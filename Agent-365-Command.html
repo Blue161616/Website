@@ -628,6 +628,7 @@
   /* control plane: type × platform filter strip (replaces the matrix) */
   .fstrip { display: flex; flex-wrap: wrap; border: 1px solid var(--border); border-radius: 13px; margin-bottom: 14px; overflow: hidden; background: rgba(63,169,255,.03); }
   .fgroup { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 9px 14px; flex: 1 1 auto; border-right: 1px solid rgba(28,55,102,.5); border-bottom: 1px solid rgba(28,55,102,.5); margin: 0 -1px -1px 0; }
+  .fbreak { flex: 0 0 100%; height: 0; }
   .fgroup.act { background: rgba(63,169,255,.06); }
   .fg-h { background: none; border: 1px solid transparent; border-radius: 8px; padding: 5px 9px; margin-right: 4px; cursor: pointer; color: var(--muted); font-family: var(--label); font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
   .fg-h b { font-family: var(--display); font-size: 15px; font-weight: 400; color: var(--text); letter-spacing: 0; }
@@ -717,7 +718,7 @@
   <section id="connect" class="hero">
     <h1>One control plane for every agent in your tenant.</h1>
     <p class="lead">A read-only view across the Microsoft Agent 365 estate — the agent registry (available,
-      with identity, without identity, local and shadow), each agent's owner, blueprint, tools, MCP servers and
+      with identity, without identity and local), each agent's owner, blueprint, tools, MCP servers and
       Defender risk indicators — built on Microsoft's own <code>AgentsInfo</code> inventory and Entra Agent ID.
       Nothing leaves your browser.</p>
     <div class="panel">
@@ -758,7 +759,7 @@
           <p><b>It cannot read <code>UnifiedAgentObservability</code>.</b> That is a Microsoft <b>Sentinel</b> /
           Log Analytics data-lake table (fed by the Agent 365 Sentinel connector), and Log Analytics has no browser
           CORS — it needs a backend. The agent-activity signal that <i>is</i> reachable in-browser is
-          <b>CloudAppEvents</b> (Defender hunting), which the Monitoring layer will use. Shadow-AI <i>detection</i> is
+          <b>CloudAppEvents</b> (Defender hunting), which the Monitoring layer will use. Local-agent <i>detection</i> is
           read from AgentsInfo; the admin-center Shadow-AI traffic tiles are GSA/portal-only.</p>
         </div>
       </details>
@@ -805,7 +806,9 @@
     ["CopilotPackages.Read.All",          "Agent 365 admin registry — catalogue packages / tools / policy templates",           false],
     ["InformationProtectionPolicy.Read",  "Purview sensitivity labels configured in the tenant",                               false],
     ["RecordsManagement.Read.All",        "Purview retention / records labels (data lifecycle)",                                false],
-    ["IdentityRiskyServicePrincipal.Read.All", "Fallback for agent risk when riskyAgents is unavailable",                        false]
+    ["IdentityRiskyServicePrincipal.Read.All", "Fallback for agent risk when riskyAgents is unavailable",                        false],
+    ["DeviceManagementManagedDevices.Read.All", "Intune — which devices running local agents are enrolled / compliant",         false],
+    ["DeviceManagementConfiguration.Read.All",  "Intune — whether an 'A365 - Block …' policy exists",                            false]
   ];
   const REQUIRED = SCOPES.filter(s => s[2]).map(s => s[0]);
   const GRAPH = "https://graph.microsoft.com/v1.0";
@@ -902,17 +905,19 @@
     out.agents.forEach(a => { put(a.entraId, a); put(a.appId, a); put("nm:" + normName(a.name), a); });
     const platOf = nm => /copilot studio/i.test(nm) ? "Copilot Studio" : /foundry/i.test(nm) ? "Microsoft Foundry" : /agent builder|365 copilot/i.test(nm) ? "Agent Builder in Microsoft 365 Copilot" : "Agent identity";
     let added = 0, matched = 0;
+    out.caps.sponsors = ids.some(x => Array.isArray(x.sponsors));
+    const spOf = x => Array.isArray(x.sponsors) ? x.sponsors.map(sp => (sp && (sp.displayName || sp.id)) || "").filter(Boolean) : null;   // null = not read
     ids.forEach(x => {
       const nm = x.displayName || x.appDisplayName || "(agent identity)";
       const match = (x.id && byVal[String(x.id).toLowerCase()]) || (x.appId && byVal[String(x.appId).toLowerCase()]) || byVal["nm:" + normName(nm)];
       if (match) {   // the Entra identity has a corresponding AgentsInfo row — count it matched whether or not AgentsInfo already linked it
         matched++;
         if (!match.managed) { match.managed = true; match.category = "identity"; match.entraId = match.entraId || x.id; }
-        match.reconciled = true;
+        match.reconciled = true; match.sponsors = spOf(x);
         return;
       }
       out.agents.push(normAgent({ AgentId: "entra:" + x.id, Name: nm, Platform: platOf(nm), EntraAgentID: x.id, LifecycleStatus: x.accountEnabled === false ? "Disabled" : "Active" }));
-      const a = out.agents[out.agents.length - 1]; a.fromEntraOnly = true; a.appId = x.appId || null; added++;
+      const a = out.agents[out.agents.length - 1]; a.fromEntraOnly = true; a.appId = x.appId || null; a.sponsors = spOf(x); added++;
     });
     out.identityReconcile = { added, reconciled: matched };
   }
@@ -1055,7 +1060,11 @@
     // Entra agent identities — the authoritative identity inventory; reconcile against AgentsInfo so the
     // "with identity" count matches the Entra Agents blade, not just AgentsInfo's sparse link.
     try {
-      const ids = await gGetAll("/servicePrincipals/microsoft.graph.agentIdentity?$select=id,appId,displayName,accountEnabled", ["AgentIdentity.Read.All"]);
+      // Sponsors ride along via $expand when the tenant allows it; if that is rejected, read identities without them
+      // and show sponsors as "not read" (never as "none").
+      let ids;
+      try { ids = await gGetAll("/servicePrincipals/microsoft.graph.agentIdentity?$select=id,appId,displayName,accountEnabled&$expand=sponsors($select=id,displayName)", ["AgentIdentity.Read.All"]); }
+      catch (e0) { ids = await gGetAll("/servicePrincipals/microsoft.graph.agentIdentity?$select=id,appId,displayName,accountEnabled", ["AgentIdentity.Read.All"]); }
       mergeEntraIdentities(out, ids);
     } catch (e) { out.caps.identities = false; notePartial("Agent identities", "Entra agent-identity inventory not read (" + (e.status || "error") + ") — grant AgentIdentity.Read.All. 'With identity' is then counted from AgentsInfo's sparse EntraAgentID link and can undercount versus the Entra Agents blade."); }
 
@@ -1071,14 +1080,14 @@
         scoped = true;   // SP list is tenant-wide; scope it to known agent identities
       }
       const agentSet = new Set(out.agents.filter(a => a.entraId).map(a => String(a.entraId).toLowerCase()));
-      let high = 0, med = 0, low = 0, risky = 0;
+      let high = 0, med = 0, low = 0, risky = 0; const ids = {};
       rows.forEach(r => {
         const st = String(r.riskState || "").toLowerCase(); if (st === "remediated" || st === "dismissed") return;
         if (scoped && agentSet.size && !agentSet.has(String(r.id).toLowerCase())) return;
-        risky++; const lvl = String(r.riskLevel || "").toLowerCase();
+        risky++; ids[String(r.id || "").toLowerCase()] = 1; const lvl = String(r.riskLevel || "").toLowerCase();
         if (lvl === "high") high++; else if (lvl === "medium") med++; else if (lvl === "low") low++;
       });
-      out.agentRisk = { protected: out.entraIdentityCount != null ? out.entraIdentityCount : null, high, med, low, risky }; out.caps.agentRisk = true;
+      out.agentRisk = { protected: out.entraIdentityCount != null ? out.entraIdentityCount : null, high, med, low, risky, ids }; out.caps.agentRisk = true;
     } catch (e) { out.caps.agentRisk = false; }
 
     onProg("Reading the agent catalogue…");
@@ -1260,11 +1269,11 @@
           { name: "CA-A11-Agents-Finance-FinanceAPI-BlockUnlessFinanceApproved", grant: ["block"], block: true, requiresCompliant: false, risk: false, all: false, reportOnly: true, via: ["scoped agent identities", "require approval"] }
         ] } };
     mergeEntraIdentities(out, [
-      { id: "a1b2c3d4-0000-0000-0000-000000000001", appId: "app-hr", displayName: "Contoso HR Helper" },
-      { id: "a1b2c3d4-0000-0000-0000-000000000002", appId: "app-fin", displayName: "Finance Forecaster (Microsoft Foundry)" },
-      { id: "a1b2c3d4-0000-0000-0000-000000000003", appId: "app-it", displayName: "IT Helpdesk Agent" },
-      { id: "entra-lab7", appId: "app-lab7", displayName: "Lab Agent 7 (Microsoft Copilot Studio)" },
-      { id: "entra-orch", appId: "app-orch", displayName: "Orchestration Agent (Microsoft Foundry)" }
+      { id: "a1b2c3d4-0000-0000-0000-000000000001", appId: "app-hr", displayName: "Contoso HR Helper", sponsors: [{ displayName: "Miranda (HR lead)" }] },
+      { id: "a1b2c3d4-0000-0000-0000-000000000002", appId: "app-fin", displayName: "Finance Forecaster (Microsoft Foundry)", sponsors: [] },
+      { id: "a1b2c3d4-0000-0000-0000-000000000003", appId: "app-it", displayName: "IT Helpdesk Agent", sponsors: [{ displayName: "Eden (IT ops)" }, { displayName: "IT Operations" }] },
+      { id: "entra-lab7", appId: "app-lab7", displayName: "Lab Agent 7 (Microsoft Copilot Studio)", sponsors: [] },
+      { id: "entra-orch", appId: "app-orch", displayName: "Orchestration Agent (Microsoft Foundry)", sponsors: [{ displayName: "Derk van der Woude" }] }
     ]);
     out.agentRisk = { protected: out.entraIdentityCount, high: 1, med: 1, low: 1, risky: 3 }; out.caps.agentRisk = true;
     out.agents.forEach(a => {
@@ -1326,6 +1335,9 @@
   function pillarIcon(k, sz) { sz = sz || 17; return `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" style="vertical-align:-4px;margin-right:3px" aria-hidden="true">${PILLAR_INNER[k]}</svg>`; }
 
   function all() { return DATA ? DATA.agents : []; }
+  // One name, one number: Defender calls these "Local agents" (one per install); the Agent 365 admin center lists the
+  // same apps as "Shadow AI" (one per app, with an instance count). We use Defender's term and install count everywhere.
+  const LOCAL_TIP = "Local agents Defender discovered on endpoints — counted per install, as in Defender's Monitored local agents. The Agent 365 admin center shows the same apps under Shadow AI, counted per app.";
   // Canonical scope for ownership questions: an agent that can have an owner — a cloud, installed agent whose owner
   // slot is known. Excludes catalogue (publisher ≠ owner), local/shadow (no owner concept) and Entra-only rows
   // (owners not read). Used EVERYWHERE "no owner / unsponsored" is counted so every tab answers the same number.
@@ -1349,7 +1361,7 @@
   // and the registry "platform" onto one product so Copilot Studio etc. share a row across types.
   function productLabel(a) {
     if (a.category === "catalog") return "Catalogue (publisher)";
-    if (a.category === "local") return "Local / shadow";
+    if (a.category === "local") return "Local agents";
     const s = (a.platform || "").toLowerCase();
     if (s.includes("copilot studio")) return "Copilot Studio";
     if (s.includes("foundry")) return "Microsoft Foundry";
@@ -1361,12 +1373,13 @@
   const ZERO_GUID = /^0{8}-0{4}-0{4}-0{4}-0{12}$/i, GUID_RX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   function ownerInfo(a) {
     if (a.local) return { txt: "—", cls: "muted" };
-    if (!a.ownerCount) return { txt: "none", cls: "v-warn" };
+    if (!a.ownerCount && a.fromEntraOnly) return { txt: "not read", cls: "muted", title: "Known only from Entra Agent ID — owners are not read for this identity" };
+    if (!a.ownerCount) return { txt: "none", cls: "v-warn", title: "No owner is assigned to this agent" };
     const raw = String(a.owners[0] || ""), nm = a.ownerNames && a.ownerNames[0];
     if (ZERO_GUID.test(raw) || (nm && ZERO_GUID.test(String(nm)))) return { txt: "deleted user", cls: "v-warn", title: "Owner object is all-zero — a deleted or orphaned sponsor" };
     if (nm && !GUID_RX.test(String(nm)) && String(nm).toLowerCase() !== raw.toLowerCase()) return { txt: nm, cls: "", extra: a.ownerCount > 1 ? "+" + (a.ownerCount - 1) : "" };
     // name didn't resolve — still a GUID
-    return { txt: "unresolved", cls: "muted", title: nm || raw };
+    return { txt: "unresolved", cls: "muted", title: "An owner is assigned, but its name could not be resolved (deleted or unreadable account): " + (nm || raw) };
   }
 
   // Collapse duplicate local agents (same app on multiple devices) into one row with a device count.
@@ -1448,33 +1461,41 @@
   }
   function renderOverview() {
     const S = overviewStats();
-    const rr = riskRollup(S.A.filter(a => !a.catalog));
+    // Real risks first; context-only indicators (weight 0: "Published Agent", "Connection count") sink to the end.
+    const rr = riskRollup(S.A.filter(a => !a.catalog)).sort((x, y) => ((riskWeight(y[0]) > 0) - (riskWeight(x[0]) > 0)) || (y[1] - x[1]));
     const rrMax = Math.max(1, ...rr.map(x => x[1]));
     const delta = trendDeltas({ total: S.total, identity: S.identity.length, high: S.highList.length, shadow: S.shadow.length });
-
-    let html = `<div class="hero-head"><div><h2>Agent estate overview</h2>
-      <div class="hero-sub">The governance lifecycle of every agent — each tier narrows the one before it. Click a tier to open it on <b>Control plane</b>.${delta ? ` <span class="muted">· trend vs ~${delta._days}d ago</span>` : ""}</div></div></div>`;
 
     // governance lifecycle staircase (SightLine exposure-lifecycle style). Each tier is a subset of the prior one.
     const A = S.A;
     const inUse = S.total - S.catalog.length;                                   // deployed, not just catalogue
     const governed = S.identity.length;                                         // has an Entra agent identity
     const sponsored = A.filter(a => a.managed && a.ownerCount > 0).length;      // governed + an owner
-    const healthy = A.filter(a => a.managed && a.ownerCount > 0 && a.riskScore === 0).length; // governed, owned, no risk
+    // Healthy also excludes agents Entra ID Protection marks risky (when that read succeeded) — two risk engines.
+    const idRisk = DATA.agentRisk && DATA.agentRisk.ids ? DATA.agentRisk.ids : null;
+    const entraRisky = a => !!(idRisk && a.entraId && idRisk[String(a.entraId).toLowerCase()]);
+    const healthy = A.filter(a => a.managed && a.ownerCount > 0 && a.riskScore === 0 && !entraRisky(a)).length;
+    const ownUnknown = A.filter(a => a.managed && a.fromEntraOnly && !a.ownerCount).length;   // identity known, owners not read
+    const localApps = groupLocal(S.local).length;
+    const hlPct = inUse ? Math.round(healthy / inUse * 100) : 0;
+    const caS = DATA.ca || null, caPols = caS ? caS.agentPolicies : [], caEnf = caPols.filter(p => !p.reportOnly).length;
+    let html = `<div class="hero-head"><div><h2>Agent estate overview</h2>
+      <div class="hero-sub"><b class="${hlPct >= 70 ? "v-good" : hlPct >= 40 ? "v-warn" : "v-bad"}">${healthy} of ${inUse} in-use agents (${hlPct}%)</b> are governed, owned and healthy. Each tier narrows the one before it. Click a tier to open it on <b>Control plane</b>.${delta ? ` <span class="muted">· trend vs ~${delta._days}d ago</span>` : ""}</div></div></div>`;
     const AC = ["#6E8FD6", "#3FA9FF", "#2FD0E0", "#46DDA8", "#5EE6B0"];
     const tiers = [
       { t: "Discovered", n: S.total, src: "AgentsInfo", req: "The agent exists in the estate", means: "It exists and can be seen", f: "open:control", d: delta && delta.total },
-      { t: "In use", n: inUse, src: "AgentsInfo", req: "Deployed — not just an available catalogue entry", means: "Actually running (incl. local / shadow)", f: "open:control" },
+      { t: "In use", n: inUse, src: "AgentsInfo", req: "Deployed — not just an available catalogue entry", means: "Actually running (incl. local agents)", f: "open:control" },
       { t: "Governed", n: governed, src: "Entra Agent ID", req: "Has an Entra agent identity / blueprint", means: "A managed identity exists", f: "seg:identity", d: delta && delta.identity },
       { t: "Owned", n: sponsored, src: "Entra owners", req: "A governed agent with an assigned owner", means: "An accountable human owns it", f: "seg:identity" },
-      { t: "Healthy", n: healthy, src: "Defender", req: "Governed, owned and no Defender risk flags", means: "In good standing", f: "view:security" }
+      { t: "Healthy", n: healthy, src: "Defender", req: idRisk ? "Governed, owned, no Defender risk flags, not risky in ID Protection" : "Governed, owned and no Defender risk flags", means: "In good standing", f: "view:security" }
     ];
     html += `<div class="lifecycle"><div class="lc-axis"><span>Governance confidence ↑</span></div><div class="lc-row">` +
       tiers.map((t, i) => {
         const c = AC[i], prev = i ? tiers[i - 1] : null;
         const ratio = prev && prev.n ? Math.round(t.n / prev.n * 100) : 100;
         const foot = i === 0 ? `<span class="v-good">the whole estate</span>`
-          : `<span class="${ratio >= 70 ? "v-good" : ratio >= 40 ? "v-warn" : "v-bad"}">${ratio}% of ${esc(prev.t.toLowerCase())}</span>`;
+          : `<span class="${ratio >= 70 ? "v-good" : ratio >= 40 ? "v-warn" : "v-bad"}">${ratio}% of ${esc(prev.t.toLowerCase())}</span>`
+            + (t.t === "Owned" && ownUnknown ? ` <span class="muted" title="Agent identities known only from Entra Agent ID. Their owners are not read, so they count neither as owned nor as no owner.">· ${ownUnknown} owner not read</span>` : "");
         return `<div class="lcard" data-f="${t.f}" style="--lc:${c};--lcbg:${c}22" tabindex="0" role="button">
           <div class="lc-tier">Tier ${i}</div><div class="lc-count">${t.n}${deltaHtml(t.d)}</div><div class="lc-title">${esc(t.t)}</div>
           <span class="lc-src">${esc(t.src)}</span>
@@ -1489,29 +1510,30 @@
     html += `<div class="lc-off"><span class="olbl">Off-funnel</span><div class="lc-off-grid">`
       + `<span class="chip2" data-f="seg:catalog"><b>${S.catalog.length}</b> catalogue · available</span>`
       + `<span class="chip2" data-f="seg:registry"><b>${S.withoutId.length}</b> without identity</span>`
-      + `<span class="chip2${S.shadow.length ? " bad" : ""}" data-f="${S.shadow.length ? "flag:shadow" : "seg:local"}" title="${S.shadow.length === S.local.length ? "Every local agent is unmanaged (shadow AI)" : S.shadow.length + " of " + S.local.length + " local agents are unmanaged (shadow AI)"}"><b>${S.local.length}</b> local${S.shadow.length ? (S.shadow.length === S.local.length ? " · all shadow AI" : " · " + S.shadow.length + " shadow") : ""}</span></div></div>`;
+      + `<span class="chip2${S.local.length ? " bad" : ""}" data-f="seg:local" title="${esc(LOCAL_TIP)}"><b>${S.local.length}</b> local ${S.local.length === 1 ? "agent" : "agents"}${S.local.length ? " · " + plz(localApps, "app") : ""}</span></div></div>`;
 
     // risk strip (5 tiles) — High risk split managed vs shadow
     const tiles = [
-      { n: S.highList.length, l: "High risk", s: `${S.highManaged} managed · ${S.highShadow} shadow`, f: "risk:High", bad: S.highList.length > 0 },
-      { n: S.noOwner, l: "No owner", s: "cloud agents, no owner", f: "flag:noowner", bad: S.noOwner > 0 },
-      { n: S.ext, l: "External endpoint", s: "outbound connectivity", f: "flag:ext", warn: S.ext > 0 },
+      { n: S.highList.length, l: "High risk", s: `${S.highManaged} cloud · ${S.highShadow} local`, f: "risk:High", bad: S.highList.length > 0 },
+      { n: S.noOwner, l: "No owner", s: "cloud agents with owners read", f: "flag:noowner", bad: S.noOwner > 0, tip: "Cloud agents whose owner list was read and is empty. Excludes catalogue, local agents and Entra-only identities (owners not read). Posture Orphaned is different: owners that exist but are disabled." },
+      caS ? { n: caEnf + "/" + caPols.length, l: "CA enforcing", s: !caPols.length ? "no agent policy" : caEnf < caPols.length ? (caPols.length - caEnf) + " report-only" : "all agent policies", sx: '<span id="ov-rtp"></span>', f: "view:security", cls: !caPols.length || !caEnf ? "bad" : caEnf < caPols.length ? "warn" : "good", tip: "Conditional Access policies that target agents: enforcing / total. Report-only policies log but do not block." }
+          : { n: "—", l: "CA enforcing", s: "policies not read", f: "view:security", cls: "", tip: "Conditional Access was not read (Policy.Read.All)." },
       { n: S.withMcp, l: "MCP servers", s: "tool connections", f: "flag:mcp", warn: S.withMcp > 0 },
-      { n: S.shadow.length, l: "Shadow AI", s: "unmanaged local", f: "flag:shadow", warn: S.shadow.length > 0 }
+      { n: S.local.length, l: "Local agents", s: S.local.length ? plz(localApps, "app") + " on endpoints" : "on endpoints", f: "seg:local", warn: S.local.length > 0, tip: LOCAL_TIP }
     ];
-    html += `<div class="tiles">` + tiles.map(t => `<div class="tile ${t.bad && t.n ? "bad" : t.warn && t.n ? "warn" : t.n ? "" : "good"}" data-f="${t.f}" tabindex="0" role="button">
-        <div class="n">${t.n}</div><div><div class="l">${esc(t.l)}</div><div class="s">${esc(t.s)}</div></div></div>`).join("") + `</div>`;
+    html += `<div class="tiles">` + tiles.map(t => `<div class="tile ${t.cls != null ? t.cls : t.bad && t.n ? "bad" : t.warn && t.n ? "warn" : t.n ? "" : "good"}" data-f="${t.f}"${t.tip ? ` title="${esc(t.tip)}"` : ""} tabindex="0" role="button">
+        <div class="n">${t.n}</div><div><div class="l">${esc(t.l)}</div><div class="s">${esc(t.s)}${t.sx || ""}</div></div></div>`).join("") + `</div>`;
 
     // two-column band — Act now (recommended steps) on the left, top risk indicators on the right
     const acts = [];
-    if (S.shadow.length) acts.push({ sev: "high", n: S.shadow.length, t: `shadow AI agent${S.shadow.length === 1 ? "" : "s"} on endpoints — unmanaged`, f: "flag:shadow" });
+    if (S.local.length) acts.push({ sev: "high", n: S.local.length, t: `local agent${S.local.length === 1 ? "" : "s"} on endpoints — outside governance`, f: "seg:local" });
     if (S.pubUnowned) acts.push({ sev: "high", n: S.pubUnowned, t: `published agent${S.pubUnowned === 1 ? "" : "s"} with no owner — available to users`, f: "flag:noowner" });
     if (S.regRisk) acts.push({ sev: "med", n: S.regRisk, t: `without-identity agent${S.regRisk === 1 ? "" : "s"} with a risk indicator`, f: "flag:regrisk" });
     if (S.outdated) acts.push({ sev: "med", n: S.outdated, t: `agent${S.outdated === 1 ? "" : "s"} running an outdated model`, f: "riskind:Outdated Model" });
     if (S.ext) acts.push({ sev: "low", n: S.ext, t: `agent${S.ext === 1 ? "" : "s"} with an external endpoint`, f: "flag:ext" });
     const actHtml = acts.length
       ? `<ul class="actlist">` + acts.slice(0, 5).map(a => `<li class="s-${a.sev}" data-f="${a.f}"><span class="an">${a.n}</span><span class="at">${esc(a.t)}</span><span class="ago">Open →</span></li>`).join("") + `</ul>`
-      : `<div class="v-good" style="border:1px solid var(--border);border-radius:11px;padding:16px">Nothing urgent — no shadow AI, unowned or outdated agents flagged.</div>`;
+      : `<div class="v-good" style="border:1px solid var(--border);border-radius:11px;padding:16px">Nothing urgent — no local, unowned or outdated agents flagged.</div>`;
 
     // top-5 risk indicators (full list lives on Posture) — the right column of the band
     const rrHtml = rr.length
@@ -1526,6 +1548,8 @@
 
     $("view").innerHTML = html;
     wireFilters();
+    // Second half of the enforcement headline: real-time protection blocks vs audits (lazy, best-effort).
+    rtpCounts().then(c => { const e = $("ov-rtp"); if (e) { e.textContent = " · real-time protection: " + c.b + " blocked / " + c.a + " audited (30d)"; e.title = "Real-time protection rule activity from BehaviorInfo over 30 days. Audits log but do not stop the action."; } }).catch(() => {});
   }
 
   // ── CONTROL PLANE (table) ──
@@ -1540,16 +1564,16 @@
   // Per-segment column sets — catalogue drops the Risk + Owner columns (it has a publisher, not an owner, and is
   // excluded from risk scoring); local shows a device count instead of lifecycle.
   const CP_COLS = {
-    identity: ["Agent", "Identity", "Owner", "Capabilities", "Risk", "Last updated"],
+    identity: ["Agent", "Identity", "Owner", "Sponsor", "Capabilities", "Risk", "Last updated"],
     registry: ["Agent", "Identity", "Owner", "Capabilities", "Risk", "Last updated"],
     catalog: ["Agent", "Publisher", "Capabilities", "Availability"],
     local: ["Agent", "Vendor", "Capabilities", "Risk", "Devices"]
   };
   const CP_SORT = { "Agent": "name", "Identity": "platform", "Owner": "owner", "Capabilities": "tools", "Risk": "risk", "Last updated": "updated" };
   // Fixed column widths (Agent takes the rest) so every section table lines up, whatever its content.
-  const CP_W = { "Identity": "150px", "Owner": "24%", "Publisher": "24%", "Vendor": "24%", "Capabilities": "170px", "Risk": "130px", "Last updated": "130px", "Availability": "170px", "Devices": "110px" };
+  const CP_W = { "Identity": "150px", "Owner": "18%", "Sponsor": "15%", "Publisher": "24%", "Vendor": "24%", "Capabilities": "170px", "Risk": "130px", "Last updated": "130px", "Availability": "170px", "Devices": "110px" };
   const cpColgroup = cols => `<colgroup>${cols.map(c => `<col${CP_W[c] ? ` style="width:${CP_W[c]}"` : ""}>`).join("")}</colgroup>`;
-  const CP_TIP = { "Last updated": "When the agent's metadata was last modified (AgentsInfo LastUpdatedDateTime). Not a usage time — per-agent usage is not exposed to hunting." };
+  const CP_TIP = { "Owner": "Owners manage the agent (from AgentsInfo). Sponsors are tracked separately in Entra.", "Sponsor": "Sponsors are the people or groups accountable for the agent identity's lifecycle and access (Entra Agent ID). Separate from owners.", "Last updated": "When the agent's metadata was last modified (AgentsInfo LastUpdatedDateTime). Not a usage time — per-agent usage is not exposed to hunting." };
   function relTime(iso) {
     const t = Date.parse(iso || ""); if (!t) return "";
     const d = Math.floor((Date.now() - t) / 864e5);
@@ -1559,10 +1583,9 @@
     switch (col) {
       case "Agent": {
         const chips = [`<span class="chip plat">${platIcon(a.platform, 12)} ${esc(a.platform)}</span>`];
-        if (a.shadow) chips.push(`<span class="chip shadow" title="Unmanaged local agent (shadow AI)">shadow</span>`);
-        else if (a.local) chips.push(`<span class="chip local">local</span>`);
+        if (a.local) chips.push(`<span class="chip local" title="${esc(LOCAL_TIP)}">local</span>`);
         if (a.dupCount > 1) chips.push(`<span class="chip dev" title="Same app on ${a.dupCount} devices">${a.dupCount} devices</span>`);
-        if (!a.local && !a.catalog && a.ownerCount === 0) chips.push(`<span class="chip noown" title="No owner assigned">no owner</span>`);
+        if (!a.local && !a.catalog && !a.fromEntraOnly && a.ownerCount === 0) chips.push(`<span class="chip noown" title="No owner assigned">no owner</span>`);
         if (a.externalEndpoint) chips.push(`<span class="chip ext" title="Runtime endpoint with external connectivity">external</span>`);
         if (a.mcp) chips.push(`<span class="chip mcp" title="${a.mcp} MCP server(s)">MCP ${a.mcp}</span>`);
         return `<td><div class="aname">${esc(a.name)}<span class="chips">${chips.join("")}</span></div>${a.model ? `<div class="asub">${esc(modelName(a.model))}</div>` : ""}</td>`;
@@ -1574,6 +1597,12 @@
       case "Owner": {
         const o = ownerInfo(a);
         return `<td><span class="${o.cls}"${o.title ? ` title="${esc(o.title)}"` : ""}>${esc(o.txt)}</span>${o.extra ? ` <span class="muted">${esc(o.extra)}</span>` : ""}</td>`;
+      }
+      case "Sponsor": {
+        if (!a.managed) return '<td><span class="muted">—</span></td>';
+        if (a.sponsors == null) return '<td><span class="muted" title="Sponsors were not read for this identity (the sponsors read was not available, or the identity was not matched in Entra).">not read</span></td>';
+        if (!a.sponsors.length) return '<td><span class="v-warn" title="This agent identity has no sponsor in Entra">none</span></td>';
+        return `<td title="${esc(a.sponsors.join(", "))}">${esc(a.sponsors[0])}${a.sponsors.length > 1 ? ` <span class="muted">+${a.sponsors.length - 1}</span>` : ""}</td>`;
       }
       case "Publisher": return `<td>${a.publisher ? esc(a.publisher) : a.vendor ? esc(a.vendor) : '<span class="muted">—</span>'}</td>`;
       case "Vendor": return `<td>${a.vendor ? esc(a.vendor) : '<span class="muted">—</span>'}</td>`;
@@ -1605,13 +1634,14 @@
     const listCard = (title, items, fmt) => `<div class="dcol"><h4>${esc(title)}</h4>` +
       (items && items.length ? `<ul class="dlist">${items.slice(0, 20).map(fmt).join("")}</ul>` : `<div class="muted">None.</div>`) + `</div>`;
     const idc = `<div class="dcol"><h4>Identity &amp; governance</h4><dl class="kv">
-      ${kv("Category", a.managed ? "Agent identity (blueprint)" : a.local ? "Local / shadow" : "Registry-only (no identity)")}
+      ${kv("Category", a.managed ? "Agent identity (blueprint)" : a.local ? "Local agent (endpoint)" : "Registry-only (no identity)")}
       ${a.fromEntraOnly ? kv("Source", '<span class="v-warn">Entra Agent ID — not in Defender AgentsInfo</span>') : a.reconciled ? kv("Source", "AgentsInfo + Entra Agent ID (reconciled)") : ""}
       ${kv("Platform", esc(a.platform))}
       ${a.managed ? kv("Entra agent id", "<code>" + esc(a.entraId) + "</code>") : ""}
       ${a.bpId ? kv("Blueprint", (a.blueprintName ? esc(a.blueprintName) + " · " : "") + "<code>" + esc(a.bpId) + "</code>") : ""}
       ${a.publisher ? kv("Publisher", esc(a.publisher)) : ""}
       ${kv("Owner(s)", a.local ? '<span class="muted">n/a (endpoint agent)</span>' : a.ownerCount === 0 ? '<span class="v-warn">none — no owner</span>' : esc((a.ownerNames || a.owners).join(", ")))}
+      ${a.managed ? kv("Sponsor(s)", a.sponsors == null ? '<span class="muted">not read</span>' : a.sponsors.length ? esc(a.sponsors.join(", ")) : '<span class="v-warn">none — no sponsor</span>') : ""}
       ${a.lifecycle ? kv("Lifecycle", esc(a.lifecycle)) : ""}
       ${a.published ? kv("Published", esc(a.published)) : ""}
       ${a.availability ? kv("Availability", esc(a.availability)) : ""}
@@ -1678,9 +1708,9 @@
     identity: "Agents with an Entra Agent ID (a managed identity / blueprint) — the governed subset.",
     registry: "In AgentsInfo but with no Entra identity yet (e.g. Agent Builder) — registry-only, ungoverned.",
     catalog: "Available-to-install marketplace agents (Platform “Other”, publisher-listed) — not deployed or governed in your tenant, so excluded from owner & risk counts.",
-    local: "Local AI agents Defender discovered on user devices (shadow AI when unmanaged) — no Entra identity."
+    local: "Local agents Defender discovered on user devices — no Entra identity. The Agent 365 admin center lists the same apps under Shadow AI."
   };
-  const PROD_ORDER = ["Copilot Studio", "Microsoft Foundry", "Agent Builder (M365 Copilot)", "SDK / CLI & other", "Other", "Catalogue (publisher)", "Local / shadow"];
+  const PROD_ORDER = ["Copilot Studio", "Microsoft Foundry", "Agent Builder (M365 Copilot)", "SDK / CLI & other", "Other", "Catalogue (publisher)", "Local agents"];
   function crossActive() { return !!(STATE.flag || STATE.risk || STATE.riskInd); }
 
   function renderControl() {
@@ -1698,12 +1728,18 @@
     // of that type (no empty cells). Group label = whole type; chip = type × platform.
     const SEGS = ["identity", "registry", "catalog", "local"];
     const segOn = c => !crossActive() && STATE.seg === c && !STATE.prod;
+    // What sits behind a chip (matters for the "SDK / CLI & other" catch-all): its top blueprints by agent count.
+    const bpBreakdown = (c, L) => {
+      const m = {}; A.forEach(a => { if (a.category === c && productLabel(a) === L) { const k = a.blueprintName || (a.bpId ? "unnamed blueprint" : "no blueprint"); m[k] = (m[k] || 0) + 1; } });
+      const top = Object.entries(m).sort((x, y) => y[1] - x[1]);
+      return top.length > 1 || (top.length === 1 && top[0][0] !== "no blueprint") ? " — by blueprint: " + top.slice(0, 6).map(x => x[0] + " " + x[1]).join(", ") + (top.length > 6 ? ", …" : "") : "";
+    };
     let html = `<div class="fstrip">` + SEGS.map(c => {
       const plats = prodRows.filter(L => products[L][c] > 0);
       const chips = plats.length > 1 || (plats.length === 1 && c !== "catalog" && c !== "local")
-        ? plats.map(L => `<button class="fg-chip ${!crossActive() && STATE.seg === c && STATE.prod === L ? "on" : ""}" data-cell="${c}" data-prod="${esc(L)}" title="${esc(SEG_META[c])} · ${esc(L)}">${platIcon(L, 13)} ${esc(L)} <b>${products[L][c]}</b></button>`).join("") : "";
-      return `<div class="fgroup ${!crossActive() && STATE.seg === c ? "act" : ""}"><button class="fg-h segsel ${segOn(c) ? "on" : ""}" data-seg="${c}" title="${esc(SEG_DESC[c])}">${esc(SEG_META[c])} <b>${colTot[c]}</b></button>${chips}</div>`;
-    }).join("") + `</div>`;
+        ? plats.map(L => `<button class="fg-chip ${!crossActive() && STATE.seg === c && STATE.prod === L ? "on" : ""}" data-cell="${c}" data-prod="${esc(L)}" title="${esc(SEG_META[c])} · ${esc(L)}${esc(bpBreakdown(c, L))}">${platIcon(L, 13)} ${esc(L)} <b>${products[L][c]}</b></button>`).join("") : "";
+      return `<div class="fgroup ${!crossActive() && STATE.seg === c ? "act" : ""}"><button class="fg-h segsel ${segOn(c) ? "on" : ""}" data-seg="${c}" title="${esc(SEG_DESC[c])}">${esc(SEG_META[c])} <b>${colTot[c]}</b></button>${chips}</div>${c === "registry" ? '<div class="fbreak"></div>' : ""}`;
+    }).join("") + `</div>`;   // row 1 = with / without identity, row 2 = catalogue + local
 
     // Count lab/stale agents in the current view (with hideLab off) so the toggle shows what it will hide.
     const _hl = STATE.hideLab; STATE.hideLab = false;
@@ -1714,7 +1750,7 @@
     html += `<div class="filters">
       <input type="search" id="fQ" placeholder="Search name, platform, vendor…" value="${esc(STATE.q)}" />
       <select id="fRisk"><option value="">Any risk</option><option>High</option><option>Medium</option><option>Low</option><option value="None">None</option></select>
-      <select id="fFlag"><option value="">Any flag</option><option value="noowner">No owner</option><option value="risk">Has risk indicator</option><option value="regrisk">Risk, no identity</option><option value="ext">External endpoint</option><option value="mcp">Has MCP server</option><option value="connected">Multi-agent</option><option value="shadow">Shadow AI</option></select>
+      <select id="fFlag"><option value="">Any flag</option><option value="noowner">No owner</option><option value="risk">Has risk indicator</option><option value="regrisk">Risk, no identity</option><option value="ext">External endpoint</option><option value="mcp">Has MCP server</option><option value="connected">Multi-agent</option><option value="shadow">Local agent</option></select>
       <button class="togglebtn ${STATE.hideLab ? "on" : ""}${!labStaleN && !STATE.hideLab ? " muted" : ""}" id="fLab" title="Hide lab/test-named agents and inactive/deprecated (stale) ones${labStaleN ? ` — ${labStaleN} in view` : " — none in this view"}">${STATE.hideLab ? "✓ " : ""}Hide stale / lab${labStaleN ? ` <span class="tb-n">${labStaleN}</span>` : ""}</button>
       <span class="fsp"></span>
       ${STATE.prod ? `<span class="prodchip">${esc(STATE.prod)}<span class="x" id="prodX" title="Clear platform filter">✕</span></span>` : ""}
@@ -1737,7 +1773,7 @@
       const cols = CP_COLS.identity, span = cols.length;
       const filtered = all().filter(matchRest).sort(cmp);
       shownCount = filtered.length;
-      const label = STATE.riskInd ? `indicator “${STATE.riskInd}”` : STATE.risk ? STATE.risk + " risk" : ({ noowner: "no owner", risk: "has a risk indicator", regrisk: "risk, without identity", ext: "external endpoint", mcp: "has MCP server", connected: "multi-agent", shadow: "shadow AI" }[STATE.flag] || "filtered");
+      const label = STATE.riskInd ? `indicator “${STATE.riskInd}”` : STATE.risk ? STATE.risk + " risk" : ({ noowner: "no owner", risk: "has a risk indicator", regrisk: "risk, without identity", ext: "external endpoint", mcp: "has MCP server", connected: "multi-agent", shadow: "local agent" }[STATE.flag] || "filtered");
       html += `<div class="note"><b>Cross-type filter:</b> ${esc(label)} — showing ${filtered.length} agent${filtered.length === 1 ? "" : "s"} across all types. <span class="sumopen" id="xClear">Clear filter</span></div>`;
       const bySeg = {}; filtered.forEach(a => (bySeg[a.category] = bySeg[a.category] || []).push(a));
       ["identity", "registry", "catalog", "local"].forEach(c => {
@@ -1829,7 +1865,7 @@
     if (noOwner) push("Medium", "Entra", plz(noOwner, "cloud agent") + " with no owner", "Assign an owner so lifecycle and access decisions have an accountable human.", noOwner + " no owner", "flag:noowner");
     if (inj) push("Medium", "Defender", plz(inj, "agent") + " exposed to indirect prompt injection", "Review grounding sources these agents trust.", inj + " prompt injection", "");
     if (ext) push("Medium", "Entra", plz(ext, "agent") + " with an external endpoint", "Outbound connectivity widens the data-exfiltration surface.", ext + " external endpoint", "flag:ext");
-    if (shadow) push("Medium", "Intune", plz(shadow, "shadow (unmanaged local) agent"), "Consider Intune blocking policies (e.g. OpenClaw) on managed Windows devices.", shadow + " shadow AI", "flag:shadow");
+    if (shadow) push("Medium", "Intune", plz(shadow, "local agent") + " on endpoints", "Outside Entra governance. Consider Intune blocking policies (e.g. OpenClaw) on managed Windows devices.", plz(shadow, "local agent"), "seg:local");
     if (weak) push("Low", "Defender", plz(weak, "agent") + " with weak instructions", "System prompt lacks guardrails.", weak + " weak instructions", "riskind:Weak Instructions");
     if (lic && lic.agent365 === false) push("Info", "Licence", "Agent 365 not licensed — enforcement is out of licence", "CA for agents, Purview DLP and runtime blocking need Microsoft Agent 365 (E7 / add-on). Findings above are read where possible; acting on them needs the licence.", "not licensed", "");
     fs.sort((a, b) => R[b.sev] - R[a.sev]);
@@ -1851,7 +1887,7 @@
     const compliantCA = ca ? ca.agentPolicies.some(p => p.requiresCompliant) : null;
 
     let html = `<div class="hero-head"><div><h2>Security controls</h2>
-      <div class="hero-sub">Agent posture across Entra · Defender · Purview · Intune — read-only, from signals a browser can reach. Enforcement needs the Agent 365 licence.</div></div></div>`;
+      <div class="hero-sub">Agent posture across Entra · Defender · Purview · Intune — read-only, from signals a browser can reach. Most enforcement needs the Agent 365 licence.</div></div></div>`;
 
     // Prioritised findings as clickable tags at the top — click one to expand its detail + drill-down.
     html += `<div class="findbar"><div class="fb-row"><span class="fb-lbl">⚑ Findings</span>`
@@ -1866,7 +1902,7 @@
       { key: "entra", name: "Entra", ok: !!(ca && ca.coversAgents), s: ca ? (ca.coversAgents ? "CA targets agents" : "no agent CA") : "not read" },
       { key: "defender", name: "Defender", ok: rr.length > 0, s: rr.length ? "Security for AI active" : (lic.agent365 ? "no indicators" : "needs Agent 365") },
       { key: "purview", name: "Purview", ok: null, s: "portal / limited API" },
-      { key: "intune", name: "Intune", ok: !!compliantCA, s: compliantCA ? "compliant-device CA" : "device trust not enforced" }
+      { key: "intune", name: "Intune", ok: compliantCA ? true : null, s: compliantCA ? "compliant-device CA" : "device trust: agent users only" }
     ];
     // Left pillar menu (Entra/Defender/Purview/Intune) is built from `kpis` below in the seclayout — one panel
     // shows at a time so the active pillar fits without scrolling past the others.
@@ -1897,13 +1933,13 @@
     const noRisk = (ar && prot != null) ? Math.max(0, prot - (ar.high + ar.med + ar.low)) : null;
     const idpStat = ar
       ? `<div class="statrow">`
-        + `<div class="statcell"><div class="sv">${prot != null ? prot : "—"}</div><div class="sl">Total protected</div></div>`
+        + `<div class="statcell"><div class="sv">${prot != null ? prot : "—"}</div><div class="sl">Total monitored</div></div>`
         + `<div class="statcell high"><div class="sv">${ar.high}</div><div class="sl">High risk</div></div>`
         + `<div class="statcell med"><div class="sv">${ar.med}</div><div class="sl">Medium risk</div></div>`
         + `<div class="statcell low"><div class="sv">${ar.low}</div><div class="sl">Low risk</div></div>`
         + `<div class="statcell"><div class="sv">${noRisk != null ? noRisk : "—"}</div><div class="sl">No risk</div></div>`
         + `</div>`
-      : `<div class="muted">Agent risk not read — grant IdentityRiskyServicePrincipal.Read.All. Agents protected: ${DATA.entraIdentityCount != null ? DATA.entraIdentityCount : "—"}.</div>`;
+      : `<div class="muted">Agent risk not read — grant IdentityRiskyServicePrincipal.Read.All. Agents monitored: ${DATA.entraIdentityCount != null ? DATA.entraIdentityCount : "—"}.</div>`;
     // CA "Agent risk — block risky agents" card — card + semicircle cov-gauge sourced from Microsoft-365-Posture.html
     // (CA Coverage matrix). Agent-risk CA uses conditions.agentRiskLevels + includeAgentIdServicePrincipals, not the
     // workload service-principal fields; summarizeCA derives available/enforced/reportOnly/allAgents.
@@ -1943,6 +1979,7 @@
           + `<div class="erisk-desc">Flags anomalous agent activity — dynamic risk from Identity Protection.</div>`
           + `<div class="erisk-chips"><span class="echip">Risky agents</span><span class="echip">Risk detections</span></div>`
           + idpStat
+          + `<div class="meta" style="margin-top:8px">Licence: Entra ID P2 during preview. Microsoft states ID Protection for agents will <b>soon require Microsoft Agent 365</b>. <a href="https://learn.microsoft.com/entra/id-protection/concept-risky-agents" target="_blank" rel="noopener">Learn ↗</a></div>`
         + `</div>`
         + `<div class="erisk-mid">`
           + `<div class="erisk-arrow"><span class="erisk-track"></span><span class="erisk-arrow-lbl">agent risk</span></div>`
@@ -1955,7 +1992,26 @@
           + `<div class="erisk-chips"><span class="echip">Agent-risk condition</span><span class="echip">Block</span></div>`
           + caInner
         + `</div>`
-      + `</div></div>`;
+      + `</div>`
+      + (() => {
+          const idA = A.filter(a => a.managed), spRead = idA.filter(a => a.sponsors != null), spHave = spRead.filter(a => a.sponsors.length).length;
+          const spVal = spRead.length ? `<span class="${spHave === spRead.length ? "v-good" : "v-warn"}">${spHave} of ${spRead.length} sponsored</span>` : '<span class="muted">not read</span>';
+          return `<div class="dsec" style="--dc:#46DDA8;margin-top:14px"><div class="dsec-h"><span class="dsec-n">G</span><span class="dsec-t">Governance</span><span class="dsec-sub">who is accountable · what access · which network · click a row for where to check</span></div><ul class="dlist">`
+            + xli("Sponsors", spVal, "People or groups accountable for an agent identity's lifecycle and access — tracked separately from owners." + (spRead.length && spRead.length < idA.length ? " " + (idA.length - spRead.length) + " not read." : ""),
+                { why: "A sponsor is the human answer to 'who vouches for this agent?'. Agents without one have nobody to approve access or respond when lifecycle workflows ask whether the agent is still needed.",
+                  where: "Entra admin center › Agent ID › All agent identities → an agent › Owners and sponsors",
+                  portal: ["Entra admin center", "https://entra.microsoft.com/"], learn: "https://learn.microsoft.com/entra/id-governance/agent-id-governance-overview" })
+            + xli("Access packages for agents", null, "Entra ID Governance: time-bound, approved access for agents instead of standing permissions. Premium (Agent 365).",
+                { why: "Access packages scope what an agent may reach and for how long; sponsor-driven lifecycle workflows remove access when it is no longer needed. Their assignments are not read here.",
+                  where: "Entra admin center › ID Governance › Entitlement management › Access packages",
+                  portal: ["Entra admin center", "https://entra.microsoft.com/"], learn: "https://learn.microsoft.com/entra/id-governance/agent-id-governance-overview" })
+            + xli("Network controls for agents", null, "Global Secure Access: inspect and filter agent traffic to web, AI and MCP endpoints.",
+                { why: "Network-level controls apply to agent traffic regardless of what the agent's own configuration says — the backstop when identity policy is report-only. Their configuration is not read here.",
+                  where: "Entra admin center › Global Secure Access",
+                  portal: ["Entra admin center", "https://entra.microsoft.com/"], learn: "https://learn.microsoft.com/entra/global-secure-access/concept-secure-web-ai-gateway-agents" })
+            + `</ul></div>`;
+        })()
+      + `</div>`;
 
     // Defender — Security for AI: discover → posture → protect → detect.
     // Reachable (live from AgentsInfo/riskLevel): the posture risk distribution, Entra-vs-Defender comparison, MCP
@@ -2024,7 +2080,8 @@
         + `<div class="refnote">Microsoft Learn capability reference, not tenant state.</div>`
         + `<ul class="dlist" style="margin-top:10px">`
           + li("Default rule", '<span class="v-warn">audit only</span>', "", "The default real-time rule audits all agents; blocking needs custom rules.")
-          + li("Endpoint runtime protection", (lic.agent365 || lic.mdeP2) ? '<span class="v-good">Audit → Block</span>' : "needs MDE P2", "", "Defender control deployed via Intune. Block / audit events → Monitoring → BehaviorInfo.")
+          + li("Copilot Studio blocking rules", Date.now() < Date.UTC(2026, 11, 24) ? '<span class="v-warn">re-create by 23 Dec 2026</span>' : '<span class="v-warn">old onboarding retired 23 Dec 2026</span>', "", "Blocking set up through the old Copilot Studio onboarding does not migrate when it retires on 23 December 2026. Re-create the rules under Policies & rules › Real-time protection, or those agents fall back to audit.")
+          + li("Endpoint runtime protection", (lic.agent365 || lic.mdeP2) ? '<span class="v-good">Audit → Block</span>' : "needs MDE P2", "", "Defender for Endpoint control for local agents (Intune or Defender policy). A detection raises a “Suspicious AI prompt injection” alert — Informational in audit mode → Monitoring → AlertInfo.")
           + li("Audit / block activity", '<span id="def-blk" class="muted">reading 30 days…</span>', "", "Real-time protection rule activity (BehaviorInfo), best-effort over 30 days.")
         + `</ul>`
       + `</div>`
@@ -2045,7 +2102,8 @@
     // with a delegated browser read (sensitivity + retention labels) expand to the live list; the rest are
     // portal-only (no browser API) and expand to a portal deep link — honest, never a faked policy list.
     const purview = `<div class="card" id="sec-purview"><h3>${pillarIcon("purview")} Purview — data &amp; compliance <span class="pill na" style="margin-left:auto">portal / limited API</span></h3>`
-      + `<div class="pv-tag">Agents inherit your <b>existing</b> Purview controls — the same labels, DLP, retention and audit that protect users, applied to agents automatically. Click a control for detail. <a href="https://learn.microsoft.com/en-us/microsoft-agent-365/guidance/purview-agent-365" target="_blank" rel="noopener">How Purview supports Agent 365 ↗</a></div>`
+      + `<div class="pv-tag">Agents use your <b>existing</b> Purview controls. <b>Audit, data classification and Compliance Manager AI assessments</b> apply to an agent instance automatically; <b>labels, DLP, insider risk, communication compliance, retention and eDiscovery</b> apply only once the agent instance is added to the policy, like a user. Click a control for detail. <a href="https://learn.microsoft.com/en-us/purview/ai-agent-365" target="_blank" rel="noopener">Purview for Agent 365 ↗</a></div>`
+      + `<div class="refnote" style="margin:0 0 10px"><b>Caveats:</b> content an agent creates does not inherit sensitivity labels · an encrypted label must explicitly grant the agent VIEW and EXTRACT · DLP covers Teams, SharePoint/OneDrive and email only.</div>`
       + `<div class="pv-flow">`
         + `<div class="pv-node"><span class="pv-ic">👤🤖</span><span class="pv-lbl">Users + agents</span><span class="pv-sub">one policy plane</span></div>`
         + `<div class="pv-arrow">→</div>`
@@ -2074,29 +2132,30 @@
     const locRows = locSorted.map(a => {
       const devs = a.devices ? a.devices.length : (a.device ? 1 : 1);
       const blk = isBlockable(a.name);
-      return `<tr><td>${esc(a.name)}${isNode(a.name) ? ` <span class="refbadge">node.js</span>` : ""}${a.shadow ? ` <span class="refbadge">shadow</span>` : ""}</td>`
+      return `<tr><td>${esc(a.name)}${isNode(a.name) ? ` <span class="refbadge">node.js</span>` : ""}</td>`
         + `<td class="cap">${devs}</td>`
         + `<td>${blk ? '<span class="blk-ok">available</span>' : '<span class="blk-no">detect-only</span>'}</td>`
-        + `<td class="cap">${blk ? "A365 - Block " + esc(a.name) + " · portal" : "—"}</td></tr>`;
+        + `<td class="cap">${!blk ? "—" : /openclaw/i.test(a.name) ? "A365 - Block OpenClaw · portal" : /vscode|vs code/i.test(a.name) ? "VS Code extension policy · portal" : "portal"}</td></tr>`;
     }).join("");
-    const intune = `<div class="card" id="sec-intune"><h3>${pillarIcon("intune")} Intune — device &amp; blocking <span class="pill ${compliantCA ? "Low" : (ca ? "Medium" : "na")}" style="margin-left:auto">${compliantCA ? "compliant-device CA" : (ca ? "device trust not enforced" : "not read")}</span></h3>`
+    const intune = `<div class="card" id="sec-intune"><h3>${pillarIcon("intune")} Intune — device &amp; blocking <span class="pill ${compliantCA ? "Low" : "na"}" style="margin-left:auto" title="The compliant-device grant exists only for agent users on Windows 365 Cloud PCs; agent identities are block-only.">${compliantCA ? "compliant-device CA" : (ca ? "device trust: agent users only" : "not read")}</span></h3>`
       + `<div class="dstage-strip">`
         + `<button class="dstage" type="button" data-dsec="iblock" style="--dc:#3FA9FF">1 · Block</button><span class="dstage-arr">→</span>`
         + `<button class="dstage" type="button" data-dsec="itrust" style="--dc:#FFC15E">2 · Device trust</button><span class="dstage-arr">→</span>`
         + `<button class="dstage" type="button" data-dsec="ireach" style="--dc:#3FD27A">3 · Reach</button>`
       + `</div>`
       // 1 · BLOCK
-      + `<div class="dsec" id="dsec-iblock" style="--dc:#3FA9FF"><div class="dsec-h"><span class="dsec-n">1</span><span class="dsec-t">Local &amp; shadow agent blocking</span><span class="dsec-sub">which detected apps can be blocked</span><span class="pill ${locals.length ? "Medium" : "Low"}" style="margin-left:auto">${locals.length} detected · ${blockableN} blockable</span></div>`
+      + `<div class="dsec" id="dsec-iblock" style="--dc:#3FA9FF"><div class="dsec-h"><span class="dsec-n">1</span><span class="dsec-t">Local agent blocking</span><span class="dsec-sub">which detected apps can be blocked</span><span class="pill ${locals.length ? "Medium" : "Low"}" style="margin-left:auto">${locals.length} detected · ${blockableN} blockable</span></div>`
         + `<div class="meta" style="margin-bottom:9px">Detection is broad; blocking is narrow — only specific apps, and only on Intune-enrolled <b>Windows</b> devices.</div>`
         + (locals.length
           ? `<table class="refmx"><thead><tr><th>Agent</th><th>Devices</th><th>Blocking</th><th>Policy</th></tr></thead><tbody>${locRows}</tbody></table>`
-          : `<div class="v-good">No local or shadow agents detected.</div>`)
-        + `<div class="refnote">Which apps are blockable is a Microsoft Learn capability reference. Node.js-based agents share one run type — blocking one blocks all. A block creates an Intune policy named “A365 - Block &lt;agent&gt;”; its applied state is read in Intune (no browser API).</div>`
+          : `<div class="v-good">No local agents detected.</div>`)
+        + `<div class="refnote">Which apps are blockable is a Microsoft Learn capability reference. <b>Blocking OpenClaw also blocks Gemini CLI, QClaw, Claw/Nanobot and other Node.js processes</b> — they share one run type. Learn documents the policy name “A365 - Block OpenClaw”; VS Code extensions are blocked through a VS Code extension policy. Applied state is read in Intune, not here.</div>`
+        + `<div class="meta" style="margin-top:8px"><b>Block policies in Intune:</b> <span id="intune-pol" class="muted">reading…</span></div>`
       + `</div>`
       // 2 · DEVICE TRUST
-      + `<div class="dsec" id="dsec-itrust" style="--dc:#FFC15E"><div class="dsec-h"><span class="dsec-n">2</span><span class="dsec-t">Device trust for agents</span><span class="dsec-sub">compliant-device gate &amp; Cloud PC baseline · click a row for where to check</span><span class="pill ${compliantCA ? "Low" : (ca ? "Medium" : "na")}" style="margin-left:auto">${compliantCA ? "compliant-device CA" : (ca ? "not required" : "not read")}</span></div><ul class="dlist">`
+      + `<div class="dsec" id="dsec-itrust" style="--dc:#FFC15E"><div class="dsec-h"><span class="dsec-n">2</span><span class="dsec-t">Device trust for agents</span><span class="dsec-sub">compliant-device gate &amp; Cloud PC baseline · click a row for where to check</span><span class="pill ${compliantCA ? "Low" : "na"}" style="margin-left:auto">${compliantCA ? "compliant-device CA" : (ca ? "N/A unless agent users" : "not read")}</span></div><ul class="dlist">`
         + xli("CA requires compliant device",
-            (ca ? (compliantCA ? '<span class="v-good">yes</span>' : '<span class="v-warn">no</span>') : '<span class="muted">not read</span>'),
+            (ca ? (compliantCA ? '<span class="v-good">yes</span>' : '<span class="muted">no · only applies to agent users</span>') : '<span class="muted">not read</span>'),
             "Device-compliance grant on an agent-targeting CA policy — the same grant shown in the Entra panel.",
             { why: "Windows 365 for Agents integrates with Entra Conditional Access for agent users: with a compliant-device grant, agents connecting from a non-compliant Cloud PC are blocked from accessing resources or running tasks.",
               where: "Entra admin center › Protection › Conditional Access › Policies → agent-targeting policy › Grant › Require device to be marked as compliant",
@@ -2126,6 +2185,7 @@
       + `<div class="dsec" id="dsec-ireach" style="--dc:#3FD27A"><div class="dsec-h"><span class="dsec-n">3</span><span class="dsec-t">Enforcement reach</span><span class="dsec-sub">where a block can actually land</span><span class="pill Low" style="margin-left:auto">cross-correlated</span></div>`
         + `<div class="meta" style="margin-bottom:10px">Of the devices where local agents run, how many are Windows &amp; Defender-onboarded — where an Intune block policy can actually land? Correlated live from <b>AgentsInfo × DeviceInfo</b>.</div>`
         + `<div id="reach-out"><span class="muted">Correlating…</span></div>`
+        + `<div class="meta" style="margin-top:8px"><b>Intune enrolment:</b> <span id="reach-intune" class="muted">reading…</span></div>`
       + `</div></div>`;
 
     html += `<div class="seclayout">${secNavHtml}<div class="secpanes">`
@@ -2136,13 +2196,14 @@
       + `</div></div>`;
 
     // (Prioritised findings moved to the clickable tag bar at the top of this view.)
-    html += `<div class="note"><b>Read-only, honest coverage.</b> Entra CA + ownership and Defender risk indicators are read live; <b>Purview</b> DLP/audit/compliance config and parts of <b>Intune</b> have no browser API, so they are marked N/A, never a false pass. Enforcing any of these controls requires <b>Microsoft Agent 365</b>.</div>`;
+    html += `<div class="note"><b>Read-only, honest coverage.</b> Entra CA + ownership and Defender risk indicators are read live; <b>Purview</b> DLP/audit/compliance config and parts of <b>Intune</b> have no browser API, so they are marked N/A, never a false pass. Enforcing most of these controls requires <b>Microsoft Agent 365</b>.</div>`;
     $("view").innerHTML = html;
     wireFilters();
     wirePurview();
     wireSecNav();
     wireDefenderHunts();
     wireReachHunt();
+    wireIntuneGraph();
     wireFindTags(findings);
     wireDStepper();
   }
@@ -2172,7 +2233,7 @@
         + `<div class="statcell none rc-cell" data-rc="win" role="button" tabindex="0" title="Show these device names"><div class="sv">${won.length}</div><div class="sl">Windows · onboarded</div></div>`
         + `<div class="statcell na rc-cell" data-rc="out" role="button" tabindex="0" title="Show these device names"><div class="sv">${oor.length}</div><div class="sl">Out of reach</div></div>`
         + `</div>`
-        + `<div class="meta" style="margin-top:8px"><b>${won.length}</b> of <b>${devs.length}</b> devices running local agents are Windows &amp; Defender-onboarded — where an Intune block policy can land. The other ${oor.length} (non-Windows, not onboarded, or unmatched) are out of reach. <span class="muted">Click a tile to see the device names. Strict Intune enrolment needs Graph managedDevices.</span></div>`
+        + `<div class="meta" style="margin-top:8px"><b>${won.length}</b> of <b>${devs.length}</b> devices running local agents are Windows &amp; Defender-onboarded — where an Intune block policy can land. The other ${oor.length} (non-Windows, not onboarded, or unmatched) are out of reach. <span class="muted">Click a tile to see the device names. Intune enrolment is read separately below.</span></div>`
         + `<div id="reach-detail" class="reach-detail hidden"></div>`;
       const det = out.querySelector("#reach-detail");
       out.querySelectorAll(".rc-cell").forEach(cell => {
@@ -2201,6 +2262,38 @@
         render(info);
       })
       .catch(e => { out.innerHTML = `<span class="muted">Couldn't read DeviceInfo (${esc(e.status || "error")}) — needs ThreatHunting.Read.All. See the Device Posture tool.</span>`; });
+  }
+  // Intune via Microsoft Graph (read-only, best-effort): does an "A365 - Block …" policy exist, and are the devices
+  // that run local agents actually Intune-enrolled / compliant. Missing consent → an honest "not read", never a guess.
+  function wireIntuneGraph() {
+    const pol = $("intune-pol"), enr = $("reach-intune");
+    const devs = Array.from(new Set(all().filter(a => a.local).flatMap(a => (a.devices && a.devices.length) ? a.devices : (a.device ? [a.device] : [])).filter(Boolean).map(d => String(d).toLowerCase())));
+    if (DEMO) {
+      if (pol) pol.innerHTML = `<span class="v-warn">none found</span> <span class="muted">— no “A365 - Block …” configuration policy exists (demo)</span>`;
+      if (enr) enr.innerHTML = devs.length ? `<b>3</b> of <b>${devs.length}</b> agent devices are Intune-enrolled · <b>2</b> compliant <span class="muted">(demo)</span>` : `<span class="muted">no agent device names to match</span>`;
+      return;
+    }
+    if (pol) gGetAll("https://graph.microsoft.com/beta/deviceManagement/configurationPolicies?$select=id,name,lastModifiedDateTime&$top=100", ["DeviceManagementConfiguration.Read.All"])
+      .then(rows => {
+        const hit = (rows || []).filter(r => /^\s*A365\s*-\s*Block/i.test(r.name || ""));
+        pol.innerHTML = hit.length
+          ? hit.map(r => `<span class="pollink" title="last modified ${esc(r.lastModifiedDateTime ? new Date(r.lastModifiedDateTime).toLocaleDateString() : "unknown")}">${esc(r.name)}</span>`).join(" ") + ` <span class="muted">— exists; assignment and per-device status are in Intune</span>`
+          : `<span class="v-warn">none found</span> <span class="muted">— no “A365 - Block …” configuration policy among ${(rows || []).length} policies</span>`;
+        pol.classList.remove("muted");
+      })
+      .catch(e => { pol.innerHTML = `not read (${esc(e.status || "error")}) — grant DeviceManagementConfiguration.Read.All`; });
+    if (enr) {
+      if (!devs.length) { enr.innerHTML = "no agent device names to match"; return; }
+      gGetAll("/deviceManagement/managedDevices?$select=deviceName,operatingSystem,complianceState&$top=500", ["DeviceManagementManagedDevices.Read.All"])
+        .then(rows => {
+          const by = {}; (rows || []).forEach(r => { if (r.deviceName) by[String(r.deviceName).toLowerCase()] = r; });
+          const m = devs.map(d => by[d] || by[d.split(".")[0]]).filter(Boolean);
+          const comp = m.filter(r => /^compliant$/i.test(r.complianceState || "")).length;
+          enr.innerHTML = `<b>${m.length}</b> of <b>${devs.length}</b> agent devices are Intune-enrolled · <b>${comp}</b> compliant <span class="muted">— matched by device name against managedDevices</span>`;
+          enr.classList.remove("muted");
+        })
+        .catch(e => { enr.innerHTML = `not read (${esc(e.status || "error")}) — grant DeviceManagementManagedDevices.Read.All`; });
+    }
   }
   function wireFindTags(findings) {
     const d = $("ft-detail"); if (!d) return;
@@ -2240,6 +2333,17 @@
     if (!pairs.length) return `<span class="v-good" style="font-size:11px">No agent alerts in the last 30 days.</span>`;
     return `<span class="muted" style="font-size:10.5px;width:100%;margin-bottom:2px;display:block">Active (30 days):</span>` + pairs.map(p => `<span class="thchip">${esc(String(p[0] || "(uncategorised)"))} · ${p[1]}</span>`).join("");
   }
+  // 30-day real-time-protection activity (BehaviorInfo): { a: audited, b: blocked }. One hunt, cached per load.
+  let RTP_P = null, RTP_FOR = null;
+  function rtpCounts() {
+    if (RTP_P && RTP_FOR === DATA) return RTP_P;
+    RTP_FOR = DATA;
+    RTP_P = DEMO ? Promise.resolve({ a: 142, b: 0 })
+      : hunt("BehaviorInfo | where Timestamp > ago(30d) | where ServiceSource has_any ('Agent','AI','Foundry','Copilot') or Categories has_any ('Agent','AI') or Description has_any ('agent','prompt shield','prompt injection','jailbreak') | extend _k = iff(tostring(ActionType) has 'Block' or tostring(ActionType) has 'Prevent', 'block', 'audit') | summarize n = count() by _k", "BehaviorInfo")
+        .then(rows => { let a = 0, b = 0; (rows || []).forEach(r => { if (r._k === "block") b += r.n; else a += r.n; }); return { a, b }; });
+    RTP_P.catch(() => { RTP_P = null; });
+    return RTP_P;
+  }
   function wireDefenderHunts() {
     const blk = $("def-blk"), alrt = $("def-alrt");
     if (DEMO) {
@@ -2248,8 +2352,7 @@
       return;
     }
     if (blk) {
-      hunt("BehaviorInfo | where Timestamp > ago(30d) | where ServiceSource has_any ('Agent','AI','Foundry','Copilot') or Categories has_any ('Agent','AI') or Description has_any ('agent','prompt shield','prompt injection','jailbreak') | extend _k = iff(tostring(ActionType) has 'Block' or tostring(ActionType) has 'Prevent', 'block', 'audit') | summarize n = count() by _k", "BehaviorInfo")
-        .then(rows => { let a = 0, b = 0; (rows || []).forEach(r => { if (r._k === "block") b += r.n; else a += r.n; }); blk.innerHTML = defBlkHtml(a, b); })
+      rtpCounts().then(c => { blk.innerHTML = defBlkHtml(c.a, c.b); })
         .catch(() => { blk.innerHTML = `<span class="muted">not read — see Monitoring → BehaviorInfo</span>`; });
     }
     if (alrt) {
@@ -2261,12 +2364,14 @@
   // ── PURVIEW gate detail (clickable controls) ──
   // Two gates have a delegated, CORS-reachable Graph read; the rest are portal-only. Never fake policy state.
   const PV_GATES = [
+    { id: "dspm", ic: "📡", t: "DSPM — AI observability", d: "Microsoft's recommended starting point: active agent instances and their data risks", kind: "portal", lic: true, url: "https://purview.microsoft.com/" },
     { id: "labels", ic: "🏷️", t: "Sensitivity labels", d: "Guide how protection applies when an agent opens content", kind: "labels", scope: "InformationProtectionPolicy.Read" },
     { id: "dlp", ic: "🚫", t: "Data loss prevention (DLP)", d: "Block or warn when an agent shares regulated data", kind: "portal", lic: true, url: "https://purview.microsoft.com/datalossprevention" },
     { id: "audit", ic: "🧾", t: "Audit & eDiscovery", d: "Agent actions in one searchable record, beside users", kind: "portal", url: "https://purview.microsoft.com/audit" },
     { id: "retention", ic: "🗃️", t: "Retention & records", d: "Lifecycle rules cover agent-touched content", kind: "retention", scope: "RecordsManagement.Read.All" },
     { id: "comms", ic: "💬", t: "Communication compliance", d: "Agent interactions flow into existing review", kind: "portal", url: "https://purview.microsoft.com/communicationcompliance" },
-    { id: "insider", ic: "🕵️", t: "Insider risk management", d: "Agent activity feeds insider-risk signals", kind: "portal", url: "https://purview.microsoft.com/insiderriskmgmt" }
+    { id: "insider", ic: "🕵️", t: "Insider risk management", d: "Agent activity feeds insider-risk signals", kind: "portal", url: "https://purview.microsoft.com/insiderriskmgmt" },
+    { id: "cm", ic: "📋", t: "Compliance Manager — AI regulations", d: "Agent instances are included in the assessments for AI regulations", kind: "portal", lic: true, url: "https://purview.microsoft.com/compliancemanager" }
   ];
   const PV_CACHE = {};
   function wirePurview() {
@@ -2300,7 +2405,7 @@
     return Promise.resolve([]);
   }
   function pvPortalDetail(g) {
-    const extra = g.id === "dlp" ? " Premium Purview capability; enforcing it for agents needs Microsoft Agent 365." : "";
+    const extra = g.id === "dlp" ? " Premium Purview capability; enforcing it for agents needs Microsoft Agent 365." : g.lic ? " Premium capability; for agents it needs Microsoft Agent 365." : "";
     return `<div class="pv-note">Configured in the Microsoft Purview portal — no browser read API, so it isn't listed here.${extra} <a href="${esc(g.url)}" target="_blank" rel="noopener">Open in Purview ↗</a></div>`;
   }
   // ── Sensitivity-label taxonomy ──
@@ -2462,7 +2567,7 @@
     { key: "AgentsInfo", title: "AgentsInfo", stage: "What exists",
       desc: "What agents exist and how they're configured — identity, platform, owners, tools, risk indicators.",
       cols: ["Name", "Platform", "EntraAgentID", "LifecycleStatus"],
-      q: d => "AgentsInfo | where Timestamp > ago(" + d + "d) | summarize arg_max(Timestamp, *) by AgentId | where isempty(LifecycleStatus) or LifecycleStatus != 'Deleted' | project Name, Platform, EntraAgentID, LifecycleStatus | order by Platform asc | take 301" },
+      q: d => "AgentsInfo | where Timestamp > ago(" + d + "d) | summarize arg_max(Timestamp, *) by AgentId | where isempty(LifecycleStatus) or LifecycleStatus != 'Deleted' | where not(Platform == 'Other' and isempty(EntraAgentID)) | project Name, Platform, EntraAgentID, LifecycleStatus | order by Platform asc | take 301" },
     { key: "CloudAppEvents", title: "CloudAppEvents", stage: "What they do",
       desc: "What agents actually do — actions, tool invocations and data access (Agent 365 observability).",
       cols: ["Timestamp", "ActionType", "Application", "AccountDisplayName"],
@@ -2906,6 +3011,7 @@ AgentsInfo
 | where LifecycleStatus != "Deleted"
 | where PublishedStatus == "Published"
 | where not(Platform == "Other" and isempty(EntraAgentID))
+| where Platform !contains "local"
 | where isnotempty(Instructions) and Instructions != "N/A"
 | where strlen(Instructions) < 100
 | extend OwnerId = tostring(Owners[0])
@@ -2925,6 +3031,7 @@ AgentsInfo
 | where LifecycleStatus != "Deleted"
 | where PublishedStatus == "Published"
 | where not(Platform == "Other" and isempty(EntraAgentID))
+| where Platform !contains "local"
 | where isempty(Instructions) or Instructions == "N/A"
 | extend OwnerId = tostring(Owners[0])
 | join kind=leftouter IdentityIdtoUPN on $left.OwnerId == $right.AccountObjectId
