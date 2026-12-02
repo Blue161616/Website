@@ -24928,6 +24928,23 @@ function exclusionCount(p) {
   const u = usersCond(p);
   return (u.excludeUsers || []).length + (u.excludeGroups || []).length + (u.excludeRoles || []).length;
 }
+// Break-glass (emergency-access) accounts are MEANT to be excluded from Conditional Access, so an exclusion list
+// that holds nothing else is the recommended setup, not a hole. Recognised the way the Users and Attack Paths views
+// do: the operator's "Mark as Break-The-Glass" (stored per tenant) or the shared name pattern on the resolved
+// display name. Only individually excluded users count: a group can grow, a role is never an emergency account.
+// Microsoft's guidance is two such accounts, so more than BG_EXCL_MAX "break-glass" users is still reported.
+const BG_NAME_RE = /\bbtg\b|break[\s_-]*(the[\s_-]*)?glass|emergenc|firecall|b-?g-?admin/i;
+const BG_EXCL_MAX = 2;
+function _bgMarkSet() {
+  try { const t = (window.EP && EP.ACCOUNT && EP.ACCOUNT.tenantId) || ''; return new Set(JSON.parse(localStorage.getItem('ep_bg_' + (t || 'default')) || '[]').map(String)); }
+  catch (e) { return new Set(); }
+}
+function exclusionsBreakGlassOnly(p, names, marks) {
+  const u = usersCond(p), users = u.excludeUsers || [];
+  if (!users.length || (u.excludeGroups || []).length || (u.excludeRoles || []).length || users.length > BG_EXCL_MAX) return false;
+  names = names || DIR_NAMES; marks = marks || _bgMarkSet();
+  return users.every(id => marks.has(String(id)) || BG_NAME_RE.test(names[id] || ''));
+}
 // Named locations referenced as an exclusion on a policy.
 function excludedLocationIds(p) {
   const l = conds(p).locations;
@@ -25266,7 +25283,7 @@ function buildFindings(ctx) {
       disabled.map(pname).join('\n'));
 
   // Broad exclusions on enforcing policies — a quietly grown exclusion group is a bypass.
-  enforcing.filter(p => includesAllUsers(p) && exclusionCount(p) > 0).forEach(p => {
+  enforcing.filter(p => includesAllUsers(p) && exclusionCount(p) > 0 && !exclusionsBreakGlassOnly(p)).forEach(p => {
     const u = usersCond(p);
     const parts = [];
     if ((u.excludeGroups || []).length) parts.push((u.excludeGroups || []).length + ' ' + plural((u.excludeGroups||[]).length, 'group'));
@@ -25608,7 +25625,7 @@ function policyAssessment(p, ctx) {
     score -= 20;
   }
   const ex = exclusionCount(p);
-  if (ex > 0 && includesAllUsers(p)) {
+  if (ex > 0 && includesAllUsers(p) && !exclusionsBreakGlassOnly(p)) {
     issues.push({ sev: 'medium', title: ex + ' principal ' + plural(ex, 'exclusion') + ' on an all-users policy',
       detail: 'Everyone excluded sits outside this control. Break-glass accounts belong here; an excluded group that quietly grew over time is a silent bypass.' });
     score -= Math.min(20, ex * 6);
