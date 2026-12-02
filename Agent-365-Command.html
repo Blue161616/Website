@@ -873,19 +873,26 @@
     });
     return msalApp.initialize ? msalApp.initialize() : Promise.resolve();
   }
-  async function token(scopes, interactive) {
+  // Tokens are only ever asked for silently here. A browser blocks a popup that is not opened by a click, so a
+  // scope that still needs consent is remembered in needConsent and asked for by the "Grant access" button
+  // (grantAccess, one popup for all of them) instead of an automatic popup in the middle of a scan.
+  const needConsent = new Set();
+  const isConsentErr = e => !!e && ((window.msal && window.msal.InteractionRequiredAuthError && e instanceof window.msal.InteractionRequiredAuthError) || /interaction_required|consent_required|login_required|invalid_grant|AADSTS65001/i.test((e.errorCode || "") + " " + (e.message || "")));
+  function consentError(scopes) {
+    (scopes || []).forEach(x => needConsent.add(x));
+    const e = new Error("not granted yet: " + (scopes || []).join(", ")); e.consent = true; e.status = "not granted"; return e;
+  }
+  async function token(scopes, force) {
     if (DEMO) return "demo";
-    try {
-      if (interactive) return (await msalApp.acquireTokenPopup({ scopes })).accessToken;
-      return (await msalApp.acquireTokenSilent({ account, scopes })).accessToken;
-    } catch (e) {
-      if (!interactive && (e instanceof msal.InteractionRequiredAuthError || /interaction_required|consent_required|login_required/i.test(e.errorCode || e.message || ""))) {
-        return (await msalApp.acquireTokenPopup({ scopes })).accessToken;
-      }
-      throw e;
-    }
+    try { return (await msalApp.acquireTokenSilent({ account, scopes, forceRefresh: !!force })).accessToken; }
+    catch (e) { if (isConsentErr(e)) throw consentError(scopes); throw e; }
   }
   const tokenSilent = scopes => token(scopes, false);
+  async function grantAccess() {
+    const scopes = Array.from(needConsent); if (!scopes.length || !msalApp) return;
+    await msalApp.acquireTokenPopup({ account, scopes });   // called from a click, so the popup is allowed
+    needConsent.clear();
+  }
 
   // ── Network: paged Graph + advanced hunting, with throttle retry & 401 refresh ──
   const RETRY = [429, 500, 502, 503, 504];
@@ -1079,7 +1086,7 @@
   // ════════════════════════════════════════════════════════════════════════
   async function collectLive(onProg) {
     onProg = onProg || function () {};
-    partials.length = 0;
+    partials.length = 0; needConsent.clear();
     const out = { agents: [], caps: {}, licence: null, errors: {} };
     onProg("Reading the agent inventory…");
     // Agent inventory — AgentsInfo, latest state, all platforms. Gotchas (from the field):
@@ -1089,7 +1096,16 @@
             + " | where isempty(LifecycleStatus) or LifecycleStatus != 'Deleted'";
     let rows;
     try { rows = await hunt(q, "AgentsInfo"); out.caps.inventory = true; }
-    catch (e) { out.errors.inventory = e.message; out.caps.inventory = false; rows = []; notePartial("Defender inventory", invErrText(e.message) + " Showing Entra agent identities only — risk, local agents, tools and MCP are unknown, not zero."); }
+    catch (e) {
+      out.errors.inventory = e.message; out.caps.inventory = false; rows = [];
+      // AgentsInfo is not in the schema: ask for DeviceInfo to tell a tenant still running in Defender for Business
+      // mode (no device tables either) from a Plan 2 tenant without the AI-agent inventory.
+      if (NO_TABLE.test(e.message)) {
+        try { await hunt("DeviceInfo | take 1", "DeviceInfo"); out.defenderMode = "p2"; }
+        catch (e2) { out.defenderMode = NO_TABLE.test(e2.message) ? "business" : null; }
+      }
+      notePartial("Defender inventory", invErrText(e.message, out.defenderMode) + " Showing Entra agent identities only — risk, local agents, tools and MCP are unknown, not zero.");
+    }
     out.agents = rows.map(normAgent);
 
     onProg("Resolving blueprints…");
@@ -1114,7 +1130,7 @@
       try { ids = await gGetAll("/servicePrincipals/microsoft.graph.agentIdentity?$select=id,appId,displayName,accountEnabled&$expand=sponsors($select=id,displayName)", ["AgentIdentity.Read.All"]); }
       catch (e0) { ids = await gGetAll("/servicePrincipals/microsoft.graph.agentIdentity?$select=id,appId,displayName,accountEnabled", ["AgentIdentity.Read.All"]); }
       mergeEntraIdentities(out, ids);
-    } catch (e) { out.caps.identities = false; notePartial("Agent identities", "Entra agent-identity inventory not read (" + (e.status || "error") + ") — grant AgentIdentity.Read.All. 'With identity' is then counted from AgentsInfo's sparse EntraAgentID link and can undercount versus the Entra Agents blade."); }
+    } catch (e) { out.caps.identities = false; notePartial("Agent identities", "Entra agent-identity inventory not read (" + (e.status || e.message || "error") + ") — grant AgentIdentity.Read.All. 'With identity' is then counted from AgentsInfo's sparse EntraAgentID link and can undercount versus the Entra Agents blade."); }
 
     onProg("Checking agent risk…");
     // Identity Protection agent risk — the dynamic agent risk that feeds risk-based Conditional Access. Prefer
@@ -1183,7 +1199,7 @@
         catch (e3) { pol = await gGetAll("https://graph.microsoft.com/beta/identity/conditionalAccess/policies", ["Policy.Read.All"]); }
       }
       out.ca = summarizeCA(pol); out.caps.ca = true;
-    } catch (e) { out.caps.ca = false; out.caErr = e.message; notePartial("Conditional Access", "CA posture not read (" + e.message + ") — ensure Policy.Read.All is granted (admin consent)."); }
+    } catch (e) { out.caps.ca = false; out.caErr = e.message; notePartial("Conditional Access", "CA posture not read (" + e.message + ")" + (e.consent ? "." : " — ensure Policy.Read.All is granted (admin consent).")); }
     return out;
   }
 
@@ -3394,8 +3410,15 @@ CurrentState
   }
 
   // Plain-language cause for an inventory (advanced hunting) failure.
-  function invErrText(msg) {
+  const NO_TABLE = /Failed to resolve table or column expression named '[A-Za-z]+'/;
+  const MDE_SWITCH = "Settings → Endpoints → Licenses → Manage subscription settings → Microsoft Defender for Endpoint Plan 2";
+  function invErrText(msg, mode) {
     msg = String(msg || "");
+    if (NO_TABLE.test(msg)) {
+      if (mode === "business") return "This tenant runs in Defender for Business mode (or was switched to Plan 2 less than 6 hours ago): neither AgentsInfo nor DeviceInfo is in its advanced-hunting schema. Plan 2 licences alone do not change the mode — switch it in the Defender portal under " + MDE_SWITCH + ", then scan again once DeviceInfo answers.";
+      if (mode === "p2") return "This tenant runs in Defender for Endpoint Plan 2 mode (DeviceInfo answers), but the AgentsInfo table is not in its advanced-hunting schema — security for AI agents is not enabled or not licensed here (Microsoft Agent 365), or no agent has reported yet.";
+      return "The AgentsInfo table is not in this tenant's advanced-hunting schema — the tenant runs in Defender for Business mode, or security for AI agents is not enabled or licensed.";
+    }
     if (/suspended|account mode is not active|mtp status/i.test(msg)) return "Microsoft Defender XDR is not active on this tenant (suspended or never provisioned), so advanced hunting and the AgentsInfo inventory are unavailable.";
     if (/\b40[13]\b|unauthor|forbidden|consent/i.test(msg)) return "Advanced hunting was refused — grant ThreatHunting.Read.All (admin consent) and sign in with a role that can run hunting queries.";
     return "The Defender agent inventory (AgentsInfo) could not be read.";
@@ -3403,9 +3426,17 @@ CurrentState
   const invMissing = () => !!(DATA && DATA.caps && DATA.caps.inventory === false);
   function renderInvStub() {
     $("view").innerHTML = `<div class="stub"><h3>Couldn't read the agent inventory</h3>
-      <p>${esc(invErrText(DATA.errors.inventory))}</p>
+      <p>${esc(invErrText(DATA.errors.inventory, DATA.defenderMode))}</p>
       <p class="muted">${esc(DATA.errors.inventory || "")}</p>
-      <p class="muted">The inventory needs Microsoft Defender XDR with security for AI agents (Defender for Endpoint P2 or Microsoft Agent 365) and <b>ThreatHunting.Read.All</b>. No Entra agent identities were found either, so there is nothing to show for this tenant yet.</p></div>`;
+      <p>${esc(invStubFacts(DATA))}</p>
+      <p class="muted">The inventory needs Microsoft Defender XDR with security for AI agents (Defender for Endpoint P2 or Microsoft Agent 365) and <b>ThreatHunting.Read.All</b>.</p></div>`;
+  }
+  // What is known when the Defender inventory could not be read. A read that failed is "not read", never zero.
+  function invStubFacts(D) {
+    const caps = D.caps || {};
+    const reg = caps.catalogApi ? (D.catalogPackages + " in the Agent 365 registry (catalogue packages)") : "Agent 365 registry not read";
+    const ids = caps.identities ? ((D.entraIdentityCount || 0) + " with an Entra agent identity") : "Entra agent identities not read (unknown, not zero)";
+    return "What is known: " + reg + " · " + ids + " · local agents, risk, tools and MCP unknown.";
   }
   function renderView() {
     if (invMissing() && !all().length) { $("nav").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.getAttribute("data-view") === VIEW)); renderInvStub(); return; }
@@ -3445,7 +3476,18 @@ CurrentState
       else ln.innerHTML = `<span class="lic-chip warn" title="The agent inventory reads fine (Defender for Endpoint P2 + ThreatHunting.Read.All). Defender risk indicators and the Agent-365 security/monitoring layers need Microsoft Agent 365 (E7, or add-on) — shown as N/A, not a false negative.">▲ Agent 365 not licensed${l.e5 ? " · E5 present" : ""} — security layers N/A</span>`;
     } else ln.innerHTML = "";
     const pEl = $("partial");
-    if (partials.length) { pEl.classList.remove("hidden"); pEl.innerHTML = "<b>Partial coverage.</b> " + partials.map(p => esc(p.detail)).join(" · "); }
+    const nc = Array.from(needConsent);
+    if (partials.length || nc.length) {
+      pEl.classList.remove("hidden");
+      pEl.innerHTML = "<b>Partial coverage.</b> " + partials.map(p => esc(p.detail)).join(" · ")
+        + (nc.length ? ' <span style="display:block;margin-top:8px"><button id="btnGrant" class="btn" title="' + esc(nc.join(", ")) + '">Grant access (' + nc.length + ' permission' + (nc.length === 1 ? '' : 's') + ')</button> '
+          + '<span id="grantMsg">' + nc.length + ' read-only permission' + (nc.length === 1 ? ' has' : 's have') + ' not been granted to this app yet: ' + esc(nc.join(", ")) + '. One sign-in window asks for all of them; some need an administrator.</span></span>' : "");
+      const gb = $("btnGrant");
+      if (gb) gb.addEventListener("click", async () => {
+        try { await grantAccess(); load(); }
+        catch (e) { const m = $("grantMsg"); if (m) m.textContent = "Not granted: " + ((e && e.message) || e); }
+      });
+    }
     else pEl.classList.add("hidden");
   }
 
