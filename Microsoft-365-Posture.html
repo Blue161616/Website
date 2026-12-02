@@ -9451,7 +9451,10 @@ window.EP = (function () {
     const eh = data.entrahound || {};
     (eh.remediation || []).slice(0, 2).forEach((r, i) => {
       if (!r || !r.cut) return;
-      push("eh-cut-" + i, "Attack Paths", "entrahound", { view: "fixplan" }, i === 0 ? "critical" : "high",
+      // Rated by the worst path the cut closes (r.sev), never by its position in the plan. A summary saved
+      // before that was recorded has no r.sev: call it high, not critical.
+      const sev = r.sev ? (/^(crit|high|med)/i.test(r.sev) ? ovNormSev(r.sev) : "low") : "high";
+      push("eh-cut-" + i, "Attack Paths", "entrahound", { view: "fixplan" }, sev,
         "Cut attack-path choke point: " + r.from + " → " + r.to,
         "closes " + r.cut + " of " + r.total + " " + (r.total === 1 ? "path" : "paths"), r.cut);
     });
@@ -28269,23 +28272,36 @@ EH.ui = (function(){
   //     paths — each step is the single edge whose removal severs the most still-open paths — with
   //     cumulative coverage. All numbers are a deterministic graph delta; the AI (local-only) narrates
   //     the order, it does not compute it. ---
+  // A break-glass (emergency-access) account's standing role is by design — Microsoft's guidance is a PERMANENT
+  // Global Administrator, because PIM approval/MFA may be exactly what is broken when the account is needed. That
+  // edge is therefore never offered as a cut ("convert to PIM"): a longer path that runs through such an account
+  // must be cut at the hop that reaches the account, and a path made only of that edge (the account simply holding
+  // its role) is not something to fix at all. The account still surfaces as the Informational BreakGlass finding.
+  function edgeByDesign(e){ try { var s = N(e.s); return e.k === 'AssignedRole' && !!(s && s.flags && s.flags.breakGlass); } catch(x){ return false; } }
+  // The paths the fix plan sequences: every computed path that has at least one hop that can be cut.
+  function planPaths(pred){
+    var paths = (S.paths || []).filter(function(p){ return p.edges.some(function(e){ return !edgeByDesign(e); }); });
+    return pred ? paths.filter(pred) : paths;
+  }
   function blastRadiusPlan(maxFixes, pred){
-    var paths = (S.paths || []);
-    if(pred) paths = paths.filter(pred);
-    if(!paths.length) return { total: 0, covered: 0, steps: [] };
+    var paths = planPaths(pred);
+    var byDesign = (S.paths || []).filter(function(p){ return (!pred || pred(p)) && !p.edges.some(function(e){ return !edgeByDesign(e); }); }).length;
+    if(!paths.length) return { total: 0, covered: 0, steps: [], byDesign: byDesign };
     var byEdge = {};
-    paths.forEach(function(p, i){ p.edges.forEach(function(e){ (byEdge[e.id] = byEdge[e.id] || { e: e, idx: [] }).idx.push(i); }); });
+    paths.forEach(function(p, i){ p.edges.forEach(function(e){ if(edgeByDesign(e)) return; (byEdge[e.id] = byEdge[e.id] || { e: e, idx: [] }).idx.push(i); }); });
     var pool = Object.keys(byEdge), covered = {}, nCov = 0, steps = [], total = paths.length;
     for(var k = 0; k < (maxFixes || 8); k++){
       var best = null, bestCut = 0;
       pool.forEach(function(id){ var cut = 0, arr = byEdge[id].idx; for(var j = 0; j < arr.length; j++) if(!covered[arr[j]]) cut++; if(cut > bestCut){ bestCut = cut; best = id; } });
       if(!best || !bestCut) break;
-      byEdge[best].idx.forEach(function(i){ if(!covered[i]){ covered[i] = 1; nCov++; } });
+      // A step is as serious as the worst path it closes — its rating comes from those paths, not from its rank.
+      var worst = null;
+      byEdge[best].idx.forEach(function(i){ if(!covered[i]){ covered[i] = 1; nCov++; var r = paths[i].risk; if(r && (!worst || (r.score || 0) > (worst.score || 0))) worst = r; } });
       var e = byEdge[best].e;
-      steps.push({ k: e.k, m: e.m, from: N(e.s).label, to: N(e.t).label, cut: bestCut, cumulative: nCov, fix: EDGE_FIX[e.k] || 'Review and remove or constrain this relationship.', e: e });
+      steps.push({ k: e.k, m: e.m, from: N(e.s).label, to: N(e.t).label, cut: bestCut, cumulative: nCov, sev: worst ? worst.severity : null, fix: EDGE_FIX[e.k] || 'Review and remove or constrain this relationship.', e: e });
       if(nCov >= total) break;
     }
-    return { total: total, covered: nCov, steps: steps };
+    return { total: total, covered: nCov, steps: steps, byDesign: byDesign };
   }
   // ---- management-report summary (consumed by the shell's combined Management Report) ----
   function __ehSummary(){
@@ -28296,7 +28312,7 @@ EH.ui = (function(){
         why: (p.risk.why || []).join('; ') };
     });
     var plan = blastRadiusPlan(8);
-    var remediation = plan.steps.map(function(s){ return { edge: s.k, from: s.from, to: s.to, cut: s.cut, cumulative: s.cumulative, total: plan.total, fix: s.fix }; });
+    var remediation = plan.steps.map(function(s){ return { edge: s.k, from: s.from, to: s.to, cut: s.cut, cumulative: s.cumulative, total: plan.total, sev: s.sev, fix: s.fix }; });
     var crit = []; S.g.nodes.forEach(function(n){ if(n.critical) crit.push(n); });
     var criticalAssets = crit.slice(0, 20).map(function(n){
       return { type: (M.TYPE_LABEL[n.type] || n.type), label: n.label,
@@ -28312,7 +28328,7 @@ EH.ui = (function(){
   // Crown-jewel targets actually reached by a path, for the scope picker — most-reached first.
   function fpTargets(){
     var byT = {};
-    (S.paths || []).forEach(function(p){ var o = byT[p.target] || (byT[p.target] = { id: p.target, n: N(p.target), srcs: {}, paths: 0 }); o.srcs[p.source] = 1; o.paths++; });
+    planPaths().forEach(function(p){ var o = byT[p.target] || (byT[p.target] = { id: p.target, n: N(p.target), srcs: {}, paths: 0 }); o.srcs[p.source] = 1; o.paths++; });
     return Object.keys(byT).map(function(id){ var o = byT[id]; return { id: id, label: o.n ? o.n.label : id, type: o.n ? o.n.type : '', reachers: Object.keys(o.srcs).length, paths: o.paths }; })
       .sort(function(a, b){ return b.paths - a.paths || b.reachers - a.reachers; });
   }
@@ -28323,15 +28339,16 @@ EH.ui = (function(){
   function renderFixPlanView(){
     var sel = el('fpTarget'); if(!sel) return;
     if(S.fpTarget == null) S.fpTarget = '';
-    var targets = fpTargets(), cur = S.fpTarget;
-    sel.innerHTML = '<option value="">All critical assets · ' + (S.paths || []).length + ' path' + ((S.paths || []).length === 1 ? '' : 's') + '</option>' +
+    var targets = fpTargets(), cur = S.fpTarget, nAll = planPaths().length;
+    sel.innerHTML = '<option value="">All critical assets · ' + nAll + ' path' + (nAll === 1 ? '' : 's') + '</option>' +
       targets.map(function(t){ return '<option value="' + esc(t.id) + '">' + esc((M.TYPE_LABEL[t.type] || t.type) + ' · ' + t.label) + ' — ' + t.paths + ' path' + (t.paths > 1 ? 's' : '') + '</option>'; }).join('');
     if(cur && targets.some(function(t){ return t.id === cur; })) sel.value = cur; else { sel.value = ''; S.fpTarget = ''; }
 
     var plan = blastRadiusPlan(14, fpPred()); S._fpPlan = plan;
     var body = el('fpBody'), nb = el('fpNarrate'), gb = el('fpGraph');
+    var bgNote = plan.byDesign ? '<p class="intro" style="font-size:12.5px">Left out: <b>' + plan.byDesign + '</b> break-glass account' + (plan.byDesign === 1 ? '' : 's') + ' holding a standing role. That is by design (Microsoft guidance) — do not move it to PIM; keep phishing-resistant MFA, offline credentials and sign-in alerting.</p>' : '';
     if(!plan.total){
-      body.innerHTML = '<p class="intro">No attack paths ' + (S.fpTarget ? 'reach this target.' : 'in scope — nothing to sequence.') + '</p>';
+      body.innerHTML = '<p class="intro">No attack paths ' + (S.fpTarget ? 'reach this target.' : 'in scope — nothing to sequence.') + '</p>' + bgNote;
       if(nb) nb.classList.add('hidden'); if(gb) gb.disabled = true; renderFpStandalone(); return;
     }
     if(gb) gb.disabled = false;
@@ -28340,7 +28357,7 @@ EH.ui = (function(){
     var tn = targets.filter(function(t){ return t.id === S.fpTarget; })[0];
     var scope = S.fpTarget ? ('the paths to <b>' + esc(tn ? tn.label : 'this target') + '</b>') : 'all attack paths';
     var rows = plan.steps.map(function(s, i){ return '<li><div class="fp-row"><span class="fp-n">' + (i + 1) + '</span><div class="fp-main"><div class="fp-edge"><b>' + esc(s.k) + '</b> <span class="muted">' + esc(s.from) + ' → ' + esc(s.to) + '</span></div><div class="fp-fix">' + esc(s.fix) + '</div></div><div class="fp-cut"><b>' + s.cut + '</b> paths<div class="muted">cum. ' + s.cumulative + '/' + plan.total + '</div></div></div></li>'; }).join('');
-    body.innerHTML = '<p class="intro" style="font-size:12.5px">Greedy min-cut over ' + scope + ' — each step is the single change that severs the most still-open paths. These <b>' + plan.steps.length + '</b> fixes cut <b>' + plan.covered + ' of ' + plan.total + '</b> paths (' + pct + '%). Counts are a live graph delta; the AI only narrates the order.</p><ol class="fplist">' + rows + '</ol><div class="pathnarr" id="fpNarr"></div>';
+    body.innerHTML = '<p class="intro" style="font-size:12.5px">Greedy min-cut over ' + scope + ' — each step is the single change that severs the most still-open paths. These <b>' + plan.steps.length + '</b> fixes cut <b>' + plan.covered + ' of ' + plan.total + '</b> paths (' + pct + '%). Counts are a live graph delta; the AI only narrates the order.</p><ol class="fplist">' + rows + '</ol>' + bgNote + '<div class="pathnarr" id="fpNarr"></div>';
     renderFpStandalone();
   }
 
