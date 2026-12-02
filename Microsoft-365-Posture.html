@@ -7036,8 +7036,31 @@ window.EP = (function () {
       else if (cap && o.what) clearPartial(o.what);
       return rows;
     }
-    function huntRaw(q, at) {
+    function huntSend(q, at) {
       return send(deps.base() + "/security/runHuntingQuery", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ Query: q }) }, HUNT, at);
+    }
+    // Which Defender plan the tenant RUNS in, learned from the reads themselves (owning Plan 2 licences does not
+    // switch a tenant that started on Business Premium). "p2": a DeviceInfo query answered. "business": DeviceInfo
+    // is not in the schema but the vulnerability-management tables are — the Defender for Business schema. "none":
+    // neither is there (nothing onboarded, or the tables are not provisioned yet). null: not known.
+    let defMode = null, modeProbe = null;
+    const NO_TABLE = /Failed to resolve table or column expression named '[A-Za-z]+'/;
+    const errText = async r => { try { return typeof r.clone === "function" ? (((await r.clone().json()).error || {}).message || "") : ""; } catch (e) { return ""; } };
+    async function noteMode(q, r, at) {
+      if (!/\bDeviceInfo\b/.test(q)) return;
+      if (r.ok) { defMode = "p2"; return; }
+      if (r.status !== 400 || !/named 'DeviceInfo'/.test(await errText(r))) return;
+      if (!modeProbe) modeProbe = (async () => {
+        try { const p = await huntSend("DeviceTvmSoftwareVulnerabilities | take 1", at);
+          if (p.ok) defMode = "business"; else if (NO_TABLE.test(await errText(p))) defMode = "none"; else modeProbe = null;
+        } catch (e) { modeProbe = null; }
+      })();
+      await modeProbe;
+    }
+    async function huntRaw(q, at) {
+      const r = await huntSend(q, at);
+      try { await noteMode(q, r, at); } catch (e) {}
+      return r;
     }
     // A paged Graph list → all rows. Follows @odata.nextLink (same origin only: the token never leaves Graph) up to
     // o.maxPages; stopping there is flagged, not silent.
@@ -7060,7 +7083,7 @@ window.EP = (function () {
       return out;
     }
     return { send: send, hunt: hunt, huntRaw: huntRaw, getAll: getAll, capped: capped, notePartial: notePartial, clearPartial: clearPartial,
-      partials: () => partials.slice(), stats: stats };
+      partials: () => partials.slice(), stats: stats, defenderMode: () => defMode };
   }
   /* NET:END */
   // Top-bar chip: shown while a read waits on throttling, and for as long as a read of this session was cut short.
@@ -13432,13 +13455,30 @@ window.EP = (function () {
     const m = /Failed to resolve table or column expression named '([A-Za-z]+)'/.exec(String((err && err.message) || err || ""));
     if (!m) return null;
     const t = m[1];
-    return { table: t,
+    const mode = (() => { try { return net.defenderMode(); } catch (e) { return null; } })();
+    const SWITCH = "<b>Settings → Endpoints → Licenses → Manage subscription settings → Microsoft Defender for Endpoint Plan 2</b>";
+    if (mode === "business") return { table: t, mode: mode,
+      lead: "Not assessed — this tenant runs in Defender for Business mode (switch it to Defender for Endpoint Plan 2).",
+      title: "This tenant runs in Defender for Business mode.",
+      html: "Detected from Defender's own answer: the <code>" + esc(t) + "</code> table is not in this tenant's advanced-hunting schema while the vulnerability-management tables are — that is the Defender for Business schema. The devices are protected and show in the Defender portal, but their inventory, exposure and alert data cannot be read from here."
+        + "<br>• <b>You have Defender for Endpoint Plan 2 licences</b> — adding them does not change the mode of a tenant that started on Microsoft 365 Business Premium. Switch it in the Defender portal under " + SWITCH + " (if that choice is not offered, Microsoft Support makes the switch). It can take up to 6 hours to apply; then scan again."
+        + "<br>• <b>You have Business Premium only</b> — this data needs Defender for Endpoint Plan 2 (Microsoft 365 E5 / E5 Security, or the Defender Suite add-on)."
+        + "<br>The <b>ThreatHunting.Read.All</b> permission is working. Nothing to grant in this app." };
+    if (mode === "none") return { table: t, mode: mode,
+      lead: "Not assessed — no Defender device data in this tenant yet.",
+      title: "There is no Defender device data in this tenant yet.",
+      html: "Detected from Defender's own answer: neither the <code>" + esc(t) + "</code> table nor the vulnerability-management tables are in this tenant's advanced-hunting schema. Three causes:"
+        + "<br>• <b>No device is onboarded</b> to Defender for Endpoint yet."
+        + "<br>• <b>Just set up or just switched</b> — the tables appear after the first devices report, and up to 6 hours after a change of plan under " + SWITCH + "."
+        + "<br>• <b>No Defender for Endpoint licence</b> in this tenant."
+        + "<br>The <b>ThreatHunting.Read.All</b> permission is working. Nothing to grant in this app." };
+    return { table: t, mode: null,
       lead: "Not assessed — Defender device data isn't in advanced hunting for this tenant (Defender for Endpoint P2 needed).",
       title: "Defender device data isn't available through advanced hunting in this tenant.",
       html: "The <b>ThreatHunting.Read.All</b> permission is working — Defender answered the query, but the <code>" + esc(t) + "</code> table does not exist in this tenant. Two causes:"
-        + "<br>• <b>Licence</b> — Microsoft 365 Business Premium includes <b>Defender for Business</b>. It protects the devices and shows them in the Defender portal, but advanced-hunting device data is part of <b>Defender for Endpoint Plan 2</b> (Microsoft 365 E5 / E5 Security) only."
+        + "<br>• <b>Licence</b> — Microsoft 365 Business Premium includes <b>Defender for Business</b>. It protects the devices and shows them in the Defender portal, but advanced-hunting device data is part of <b>Defender for Endpoint Plan 2</b> (Microsoft 365 E5 / E5 Security) only. A tenant that started on Business Premium <b>stays in Defender for Business mode after Plan 2 licences are added</b>: switch it in the Defender portal under <b>Settings → Endpoints → Licenses → Manage subscription settings → Microsoft Defender for Endpoint Plan 2</b> (if that choice is not offered, Microsoft Support makes the switch). It can take up to 6 hours to apply."
         + "<br>• <b>Just set up</b> — in a newly onboarded tenant the tables appear only after the first devices have reported, typically within a few hours."
-        + "<br>There is no other read from a browser: Defender's own REST API does not allow browser (CORS) calls. Nothing to grant or fix in this app." };
+        + "<br>There is no other read from a browser: Defender's own REST API does not allow browser (CORS) calls. Nothing to grant in this app." };
   }
 
   // Compact score gauge (no grade/label) — the Endpoint (Device) views call EP.scoreGauge(score,{size}).
@@ -13757,7 +13797,7 @@ window.EP = (function () {
       nodes: nodes, edges: edges, graph: graph, reset: reset };
   })();
   return { registerView, viewApi, ensureLoaded, navSync: navSyncSoon, progHtml, kpiTrend, kpiDelta: kpiDeltaHtml, reasonLine, agoText, chainHtml, assetDelta, assetDeltaHtml, chainMatch, tvmVulns, tenantPref, makeAsk, token, tokenSilent, tokenOptional, graphBase, net, exposureGraph, exceptions, critAssets, setStatus, esc, DEMO,
-    scopedDoc, msalShim, ACCOUNT, llm, llmComplete, goto, mitre: mitreFor, scoreGauge: scoreGaugeCompact, skeleton: skeletonHtml, licenceTier, huntDiag, llmLive: () => llmState === "ok",
+    scopedDoc, msalShim, ACCOUNT, llm, llmComplete, goto, mitre: mitreFor, scoreGauge: scoreGaugeCompact, skeleton: skeletonHtml, licenceTier, huntDiag, defenderMode: () => net.defenderMode(), llmLive: () => llmState === "ok",
     estateAsk: (host) => renderSuiteAsk(host),   // the cross-estate copilot, mountable into the unified Ask page's "✦ Copilot — all domains" scope
     get account() { return account; }, get signedIn() { return !!account; },
     get IMPORT() { return IMPORT; }, get IMPORTED() { return IMPORTED; },
@@ -31396,7 +31436,7 @@ function paint(){
   const grade = score>=70?"D":score>=50?"C":score>=30?"B":"A";
   const band = '<div class="di-band">' + EP.scoreGauge(score)
     + '<div><div class="h1">Device posture · every signal per asset</div><div class="lede">' + D.devices.length + ((D.discovered || []).length ? ' managed · ' + D.discovered.length + ' discovered' : ' devices') + ' · ' + hi + ' high-risk' + (crit?(' · ' + crit + ' critical asset' + (crit===1?'':'s')):'') + ' · ' + unm + ' unmanaged · ' + nc + ' non-compliant' + (D.hasMde ? '' : ' · <span style="color:var(--sev-high)">' + (D.mdeErr && EP.huntDiag && EP.huntDiag(D.mdeErr) ? 'Defender risk + exposure not available in this tenant' : 'connect Defender for risk + exposure levels') + '</span>') + ' · <span style="color:var(--muted)">click a row for the full posture card</span></div></div></div>';
-  const src = D.imported ? ("Imported CSV · " + D.devices.length + " devices (" + (D.hasMde ? "Entra + Intune + Defender exports" : "Entra + Intune exports") + ") — not a live scan.") : D.live ? (D.hasMde ? "Live — Entra + Intune + Defender." : "Live — Entra + Intune (Defender not connected).") : "Demo data.";
+  const src = D.imported ? ("Imported CSV · " + D.devices.length + " devices (" + (D.hasMde ? "Entra + Intune + Defender exports" : "Entra + Intune exports") + ") — not a live scan.") : D.live ? (D.hasMde ? "Live — Entra + Intune + Defender" + (window.EP && EP.defenderMode && EP.defenderMode() === "p2" ? " (tenant runs in Defender for Endpoint Plan 2 mode)." : ".") : "Live — Entra + Intune (Defender not connected).") : "Demo data.";
   const mdeDg = D.mdeErr && EP.huntDiag ? EP.huntDiag(D.mdeErr) : null;
   const mdeBanner = (D.live && !D.hasMde && mdeDg) ? '<div class="di-err" style="margin-bottom:12px;line-height:1.6"><b>' + mdeDg.title + '</b> Risk, exposure and onboarding state are not shown.<br>' + mdeDg.html + '</div>'
     : (D.live && !D.hasMde) ? '<div class="di-err" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px">'
