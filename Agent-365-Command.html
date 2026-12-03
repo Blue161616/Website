@@ -462,6 +462,10 @@
   .note { font-size: 12px; color: var(--muted); background: var(--bg2); border: 1px solid var(--border); border-radius: 10px; padding: 11px 14px; margin-bottom: 16px; }
   .note b { color: var(--text); }
   .note.warn { border-color: rgba(255,193,94,.4); } .note.warn b { color: var(--amber); }
+  .set-card { background: var(--bg2); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; margin-bottom: 14px; }
+  .set-card h3 { font-size: 14px; margin-bottom: 4px; }
+  .set-card .set-src { font-size: 11px; color: var(--muted); margin-bottom: 8px; }
+  .set-pre { font-family: var(--mono); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; background: rgba(0,0,0,.25); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin: 8px 0 0; color: var(--text); }
   .stub { text-align:center; color: var(--muted); padding: 50px 24px; border: 1px dashed var(--border); border-radius: 14px; }
   .stub h3 { color: var(--text); font-size: 16px; margin-bottom: 10px; }
   .stub ul { display: inline-block; text-align: left; margin: 12px auto 0; color: var(--muted); font-size: 13px; }
@@ -823,6 +827,7 @@
       <button data-view="security">Security controls</button>
       <button data-view="posture">Posture</button>
       <button data-view="monitoring">Monitoring</button>
+      <button data-view="settings">Settings</button>
     </div>
     <div id="licenceNote"></div>
     <div id="partial" class="note warn hidden"></div>
@@ -852,6 +857,8 @@
     ["IdentityRiskyAgent.Read.All",       "Identity Protection — risky agents (the dynamic agent risk that feeds risk-based CA)", false],
     ["IdentityRiskEvent.Read.All",        "Identity Protection — agent risk detections (detail behind the risk level)",         false],
     ["CopilotPackages.Read.All",          "Agent 365 admin registry — catalogue packages / tools / policy templates",           false],
+    ["CopilotPolicySettings.Read",        "Settings page — Copilot policy settings and the Agent settings (read)",              false],
+    ["ConfigurationMonitoring.Read.All",  "Settings page — find an existing Tenant Configuration Management snapshot",          false],
     ["InformationProtectionPolicy.Read",  "Purview sensitivity labels configured in the tenant",                               false],
     ["RecordsManagement.Read.All",        "Purview retention / records labels (data lifecycle)",                                false],
     ["IdentityRiskyServicePrincipal.Read.All", "Fallback for agent risk when riskyAgents is unavailable",                        false],
@@ -3411,6 +3418,219 @@ CurrentState
     return m[key] || [];
   }
 
+  // ── SETTINGS (Microsoft 365 admin center → Agents → Settings, and Copilot policy settings) ──
+  // Read lazily when the page is opened, never during a scan. Two routes:
+  //   direct   GET beta /copilot/admin/policySettings/{id}  (CopilotPolicySettings.Read). Documented for five Copilot
+  //            settings; the three Agent settings are tried there too and fall through when Graph answers 404.
+  //   snapshot Tenant Configuration Management: a Microsoft service account reads the Agent settings into a snapshot
+  //            job, and the newest finished job is read back. A snapshot counts against the tenant's Tenant
+  //            Governance quota and needs a write-type permission, so one is only ever created by the button.
+  // Agent management rules have no documented read API and are shown as such.
+  const GRAPH_BETA = "https://graph.microsoft.com/beta";
+  const TCM_API = GRAPH + "/admin/configurationManagement";
+  const TCM_APPID = "03b07b79-c5bc-4b5e-9bfa-13acf4a99998";
+  const SET_READ = ["CopilotPolicySettings.Read"], TCM_READ = ["ConfigurationMonitoring.Read.All"], TCM_WRITE = ["ConfigurationMonitoring.ReadWrite.All"];
+  const AGENT_RES = ["microsoft.agent.useraccess", "microsoft.agent.sharing", "microsoft.agent.allowedagenttypes"];
+  const JOB_SELECT = "?$select=id,displayName,status,createdDateTime,completedDateTime,resourceLocation,resources,errorDetails";
+  // The five Copilot settings the direct endpoint documents. read(value) → [text, class]; the value meanings are
+  // Microsoft's (they differ per setting: for some "1" allows, for others "1" blocks).
+  const COPILOT_SET = [
+    { id: "microsoft.copilot.allowwebsearch", name: "Web search in Copilot",
+      why: "Web queries are handled under Bing consumer terms, outside the Microsoft 365 data commitments.",
+      read: v => v === "1" ? ["Off in Copilot and Copilot Chat", "v-good"] : v === "2" ? ["Off in Work mode · on in Web mode and Copilot Chat", ""] : ["On in Copilot and Copilot Chat", "v-warn"] },
+    { id: "microsoft.copilot.imagegeneration", name: "Designer image generation",
+      why: "Enabling this policy blocks image generation; off or not configured keeps it available.",
+      read: v => v === "1" ? ["Blocked", "v-good"] : ["Available", ""] },
+    { id: "microsoft.copilot.blockaccesstoopenfiles", name: "Copilot access to the open file",
+      why: "Applies only to users without a Microsoft 365 Copilot licence.",
+      read: v => v === "1" ? ["Blocked", "v-good"] : ["Allowed", ""] },
+    { id: "microsoft.copilot.copilotchatpinning", name: "Copilot Chat pinned in Microsoft 365 apps",
+      why: "A visibility setting, not a security control.",
+      read: v => v === "1" ? ["Pinned", ""] : ["Not pinned", ""] },
+    { id: "microsoft.copilot.allowinadmincenters", name: "Admin Copilot in the Microsoft 365 admin center",
+      why: "Whether tenant admins can use Copilot inside the admin center.",
+      read: v => v === "1" ? ["Allowed", ""] : ["Not allowed", ""] }
+  ];
+  let SET = null;
+
+  // A policy value arrives as a string (direct route) or as properties.valueObject (snapshot): both → an object.
+  function voOf(x) {
+    if (x && typeof x === "object") return x.valueObject || (x.properties && x.properties.valueObject) || x;
+    if (typeof x === "string" && /^\s*[{\[]/.test(x)) { try { const j = JSON.parse(x); return j && (j.valueObject || j); } catch (e) {} }
+    return null;
+  }
+  // Every { resourceType, properties } object anywhere in a snapshot file → { resourceType: valueObject }.
+  function parseSnapshot(json) {
+    const out = {};
+    (function walk(n, depth) {
+      if (!n || typeof n !== "object" || depth > 6) return;
+      if (Array.isArray(n)) { n.forEach(x => walk(x, depth + 1)); return; }
+      if (typeof n.resourceType === "string" && n.properties) { const vo = voOf(n); if (vo) out[n.resourceType.toLowerCase()] = vo; return; }
+      Object.keys(n).forEach(k => walk(n[k], depth + 1));
+    })(json, 0);
+    return out;
+  }
+  const whoText = c => c === "everyone" ? "All users" : c === "noOne" ? "No users" : c ? "Specific users or groups (" + c + ")" : "";
+  // The three Agent settings as rows: { name, value, cls, note } — value "" means not read.
+  function agentSettingRows(res) {
+    res = res || {};
+    const ua = res["microsoft.agent.useraccess"], sh = res["microsoft.agent.sharing"], at = res["microsoft.agent.allowedagenttypes"];
+    const uaC = ua && ua.userAssignmentCategory, shC = sh && ((sh.organizationWideSharingAssignment || {}).userAssignmentCategory || sh.userAssignmentCategory);
+    const rows = [
+      { key: "microsoft.agent.useraccess", name: "User access", value: whoText(uaC), cls: uaC === "noOne" ? "v-good" : "",
+        note: uaC === "everyone" ? "Microsoft's default: every user can use agents and plugins, subject to app policies and assignments." : "Who can use agents built by Microsoft and your organization, including plugins inside agents." },
+      { key: "microsoft.agent.sharing", name: "Sharing", value: whoText(shC), cls: shC === "everyone" ? "v-warn" : shC === "noOne" ? "v-good" : "",
+        note: shC === "everyone" ? "Review: any user can share an Agent Builder agent with the whole organization. Restricted users can still share with named people and groups." : "Who can share Agent Builder agents with everyone in the organization." }
+    ];
+    const yn = b => b === true ? "allowed" : b === false ? "blocked" : "not reported";
+    // External publishers: areISVAppsAllowed = any external publisher; when that is off,
+    // areMicrosoftCertifiedThirdPartyAppsAllowed = certified publishers only. (Mapping inferred from the
+    // documented property descriptions and the portal's two radio buttons.)
+    const ext = !at ? "" : at.areISVAppsAllowed === true ? "all external publishers" : at.areMicrosoftCertifiedThirdPartyAppsAllowed === true ? "certified external publishers only" : "external publishers blocked";
+    rows.push({ key: "microsoft.agent.allowedagenttypes", name: "Agent and plugin access",
+      value: at ? "Microsoft " + yn(at.areMicrosoftAppsAllowed) + " · your organization " + yn(at.areTenantScopedAppsAllowed) + " · " + ext : "",
+      cls: at && at.areISVAppsAllowed === true ? "v-warn" : "",
+      note: at && at.areISVAppsAllowed === true ? "Review: users can install agents and plugins from any external publisher, including uncertified ones. Data sent to them is outside Microsoft's agreements." : "Which types of apps, agents and plugins users can see and install." });
+    return rows;
+  }
+  function copilotRow(def, got) {
+    got = got || {};
+    if (got.err) return { name: def.name, value: "", cls: "", note: def.why, err: got.err };
+    if (got.value == null) return { name: def.name, value: "Not configured — " + def.read(null)[0].toLowerCase() + " (Microsoft default)", cls: def.read(null)[1], note: def.why };
+    const r = def.read(String(got.value)); return { name: def.name, value: r[0], cls: r[1], note: def.why };
+  }
+  const errShort = e => !e ? "" : e.consent ? "permission not granted" : (e.status ? e.status + " — " : "") + String(e.message || e).replace(/^(Graph|Snapshot) \d+ — /, "").slice(0, 220);
+
+  async function gJson(url, scopes, init, at) {
+    const r = await send(url, init || null, scopes, at);
+    if (!r.ok) throw await failMsg(r, "Graph");
+    return r.json();
+  }
+  // Read a finished job's snapshot file. Only ever sent to Microsoft Graph.
+  async function readJobFile(job, scopes, at) {
+    const loc = String(job.resourceLocation || "");
+    if (!/^https:\/\/graph\.microsoft\.com\//i.test(loc)) throw new Error("snapshot file location is not a Microsoft Graph address");
+    return parseSnapshot(await gJson(loc, scopes, null, at));
+  }
+  const jobDone = j => /^(succeeded|partiallySuccessful)$/.test(j.status || "");
+  const jobHasAgent = j => (j.resources || []).some(r => AGENT_RES.includes(String(r).toLowerCase()));
+  async function latestSnapshot() {
+    const jobs = await gGetAll(TCM_API + "/configurationSnapshotJobs" + JOB_SELECT, TCM_READ);
+    const done = jobs.filter(j => jobDone(j) && jobHasAgent(j)).sort((a, b) => String(b.createdDateTime).localeCompare(String(a.createdDateTime)));
+    if (!done.length) return { job: null, failed: jobs.filter(j => j.status === "failed" && jobHasAgent(j))[0] || null };
+    return { job: done[0], res: await readJobFile(done[0], TCM_READ) };
+  }
+  function demoSettings() {
+    return { agent: { "microsoft.agent.useraccess": { vo: { userAssignmentCategory: "everyone" }, src: "snapshot" },
+        "microsoft.agent.sharing": { vo: { organizationWideSharingAssignment: { userAssignmentCategory: "everyone" } }, src: "snapshot" },
+        "microsoft.agent.allowedagenttypes": { vo: { areMicrosoftAppsAllowed: true, areTenantScopedAppsAllowed: true, areISVAppsAllowed: true, areMicrosoftCertifiedThirdPartyAppsAllowed: true }, src: "snapshot" } },
+      job: { createdDateTime: new Date(Date.now() - 3 * 36e5).toISOString() },
+      copilot: { "microsoft.copilot.allowwebsearch": { value: "0" }, "microsoft.copilot.imagegeneration": { value: null }, "microsoft.copilot.blockaccesstoopenfiles": { value: "1" },
+        "microsoft.copilot.copilotchatpinning": { value: "1" }, "microsoft.copilot.allowinadmincenters": { value: "1" } } };
+  }
+  async function loadSettings() {
+    if (DEMO) return demoSettings();
+    const S = { agent: {}, copilot: {}, job: null, directErr: null, snapErr: null, failedJob: null };
+    await Promise.all(COPILOT_SET.map(async d => {
+      try { const j = await gJson(GRAPH_BETA + "/copilot/admin/policySettings/" + d.id, SET_READ); S.copilot[d.id] = { value: j.value, policyId: j.policyId }; }
+      catch (e) { S.copilot[d.id] = { err: e }; }
+    }));
+    await Promise.all(AGENT_RES.map(async id => {
+      try { const j = await gJson(GRAPH_BETA + "/copilot/admin/policySettings/" + id, SET_READ); const vo = voOf(j.value); if (vo) S.agent[id] = { vo, src: "direct" }; }
+      catch (e) { if (e.status !== 404) S.directErr = S.directErr || e; }
+    }));
+    if (AGENT_RES.some(id => !S.agent[id])) {
+      try {
+        const snap = await latestSnapshot();
+        S.failedJob = snap.failed || null;
+        if (snap.job) { S.job = snap.job; AGENT_RES.forEach(id => { if (!S.agent[id] && snap.res[id]) S.agent[id] = { vo: snap.res[id], src: "snapshot" }; }); }
+      } catch (e) { S.snapErr = e; }
+    }
+    return S;
+  }
+  // Created by a click only: asks for the snapshot permission in a sign-in window, starts the job, waits for it.
+  async function takeSnapshot(say) {
+    say("Asking for the snapshot permission…");
+    const at = (await msalApp.acquireTokenPopup({ account, scopes: TCM_WRITE })).accessToken;
+    say("Starting the snapshot…");
+    let job = await gJson(TCM_API + "/configurationSnapshots/createSnapshot", TCM_WRITE,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ displayName: "Agent 365 Command settings", description: "Agent settings read by Agent 365 Command.", resources: AGENT_RES }) }, at);
+    for (let i = 0; i < 45 && !jobDone(job) && job.status !== "failed"; i++) {
+      say("Microsoft is reading the settings… (" + (job.status || "notStarted") + ")");
+      await new Promise(res => setTimeout(res, 4000));
+      job = await gJson(TCM_API + "/configurationSnapshotJobs/" + enc(job.id) + JOB_SELECT, TCM_WRITE, null, at);
+    }
+    if (job.status === "failed") throw new Error("the snapshot failed" + ((job.errorDetails || []).length ? ": " + job.errorDetails.join("; ") : ""));
+    if (!jobDone(job)) throw new Error("the snapshot is still running — open this page again in a few minutes");
+    const res = await readJobFile(job, TCM_WRITE, at);
+    SET.job = job; SET.snapErr = null; SET.failedJob = null;
+    AGENT_RES.forEach(id => { if (res[id]) SET.agent[id] = { vo: res[id], src: "snapshot" }; });
+  }
+
+  function renderSettings() {
+    if (!SET) {
+      SET = { loading: true };
+      loadSettings().then(S => { SET = S; }).catch(e => { SET = { agent: {}, copilot: {}, fatal: e }; }).then(() => { if (VIEW === "settings") paintSettings(); });
+    }
+    paintSettings();
+  }
+  function paintSettings() {
+    let h = `<div class="hero-head"><div><h2>Settings</h2>
+      <div class="hero-sub">The tenant-wide switches behind your agents — Microsoft 365 admin center → Agents → Settings, and the Copilot policy settings. Read-only.</div></div>
+      <button class="btn sm" id="setReload" type="button">Read again</button></div>`;
+    if (SET.loading) { $("view").innerHTML = h + `<div class="set-card"><span class="spinner" style="border-color:var(--border);border-top-color:var(--accent)"></span> Reading the settings…</div>`; wireSettings(); return; }
+    if (SET.fatal) { $("view").innerHTML = h + `<div class="note warn"><b>Settings not read.</b> ${esc(errShort(SET.fatal))}</div>`; wireSettings(); return; }
+    const li = r => `<li><div class="ln"><b>${esc(r.name)}</b>${r.value ? `<span class="${r.cls || ""}">${esc(r.value)}</span>` : `<span class="muted" title="${esc(r.err ? errShort(r.err) : "")}">not read${r.err ? " (" + esc(r.err.consent ? "permission not granted" : r.err.status || "error") + ")" : ""}</span>`}</div><div class="meta">${esc(r.note || "")}</div></li>`;
+
+    // Agent settings
+    const res = {}; AGENT_RES.forEach(id => { if (SET.agent[id]) res[id] = SET.agent[id].vo; });
+    const rows = agentSettingRows(res), got = rows.filter(r => r.value).length;
+    const viaSnap = AGENT_RES.some(id => SET.agent[id] && SET.agent[id].src === "snapshot");
+    const src = !got ? "Not read yet." : viaSnap ? "From the Tenant Configuration Management snapshot taken " + esc(since(SET.job && (SET.job.completedDateTime || SET.job.createdDateTime))) + " — a change made after that is not in it." : "Read live from Microsoft Graph.";
+    h += `<div class="set-card"><h3>Agent settings</h3><div class="set-src">${src}</div><ul class="dlist">${rows.map(li).join("")}
+      <li><div class="ln"><b>Agent management rules</b><span class="muted">not readable</span></div><div class="meta">Microsoft offers no API for the rules; see them in the Microsoft 365 admin center under Agents → Settings → Agent management rules. <a class="plink" href="https://admin.microsoft.com/" target="_blank" rel="noopener">Admin center ↗</a></div></li></ul>`;
+    if (!DEMO && got < rows.length) {
+      const why = SET.snapErr ? (SET.snapErr.consent ? "This app has not been granted ConfigurationMonitoring.Read.All yet." : "Looking for a snapshot failed: " + errShort(SET.snapErr))
+        : SET.failedJob ? "The last snapshot failed" + ((SET.failedJob.errorDetails || []).length ? ": " + SET.failedJob.errorDetails.join("; ").slice(0, 300) : "") + " — usually the one-time setup below is missing."
+        : "No snapshot with these settings exists yet (snapshots are kept for 7 days).";
+      h += `<div class="note" style="margin:12px 0 0"><b>These settings come from a snapshot.</b> Microsoft Graph does not serve them directly${SET.directErr ? " (" + esc(errShort(SET.directErr)) + ")" : ""}. ${esc(why)}
+        <div style="margin-top:8px"><button class="btn sm p" id="setSnap" type="button">Take a snapshot</button> <span id="setSnapMsg" class="muted">Opens a sign-in window for ConfigurationMonitoring.ReadWrite.All, then takes about a minute. Each snapshot counts against the tenant's Tenant Governance snapshot quota.</span></div>
+        <details style="margin-top:10px"><summary style="cursor:pointer"><b>One-time setup in the tenant</b> (PowerShell, as an administrator)</summary>
+        <div class="meta" style="margin-top:6px">Adds Microsoft's Tenant Configuration Management service account and lets it read the Copilot and Agent settings. Needs a Tenant Governance licence.</div>
+        <pre class="set-pre">${esc(["Connect-MgGraph -Scopes 'Application.ReadWrite.All','AppRoleAssignment.ReadWrite.All'",
+          "New-MgServicePrincipal -AppId '" + TCM_APPID + "'",
+          "$Graph = Get-MgServicePrincipal -Filter \"AppId eq '00000003-0000-0000-c000-000000000000'\"",
+          "$TCM   = Get-MgServicePrincipal -Filter \"AppId eq '" + TCM_APPID + "'\"",
+          "$Role  = $Graph.AppRoles | Where-Object { $_.Value -eq 'CopilotPolicySettings.Read' }",
+          "New-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $TCM.Id -BodyParameter @{ AppRoleId = $Role.Id; ResourceId = $Graph.Id; PrincipalId = $TCM.Id }"].join("\n"))}</pre></details></div>`;
+    } else if (!DEMO && viaSnap) {
+      h += `<div style="margin-top:10px"><button class="btn sm" id="setSnap" type="button">Take a new snapshot</button> <span id="setSnapMsg" class="muted">Counts against the tenant's Tenant Governance snapshot quota.</span></div>`;
+    }
+    h += `</div>`;
+
+    // Copilot policy settings
+    const crow = COPILOT_SET.map(d => copilotRow(d, SET.copilot[d.id]));
+    h += `<div class="set-card"><h3>Copilot policy settings</h3><div class="set-src">${crow.some(r => r.value) ? "Read live from Microsoft Graph (tenant-level policy only; a setting scoped to a group is not readable here)." : "Not read."}</div><ul class="dlist">${crow.map(li).join("")}</ul></div>`;
+
+    const nc = Array.from(needConsent).filter(x => x === SET_READ[0] || x === TCM_READ[0]);
+    if (nc.length) h += `<div class="note warn"><b>Permission needed.</b> ${esc(nc.join(", "))} ${nc.length === 1 ? "has" : "have"} not been granted to this app yet. <button class="btn sm" id="setGrant" type="button">Grant access</button> <span id="setGrantMsg"></span></div>`;
+    h += `<div class="note"><b>How this is read.</b> Copilot policy settings: Graph beta <code>/copilot/admin/policySettings</code>. Agent settings: the same endpoint when Graph serves them, otherwise a Tenant Configuration Management snapshot (<code>microsoft.agent.useraccess</code>, <code>.sharing</code>, <code>.allowedagenttypes</code>). Both are preview APIs. Nothing on this page changes a setting.</div>`;
+    $("view").innerHTML = h; wireSettings();
+  }
+  function wireSettings() {
+    const rl = $("setReload"); if (rl) rl.addEventListener("click", () => { SET = null; renderSettings(); });
+    const g = $("setGrant"); if (g) g.addEventListener("click", async () => {
+      try { await grantAccess(); SET = null; renderSettings(); }
+      catch (e) { const m = $("setGrantMsg"); if (m) m.textContent = "Not granted: " + ((e && e.message) || e); }
+    });
+    const sb = $("setSnap"); if (sb) sb.addEventListener("click", async () => {
+      const say = t => { const m = $("setSnapMsg"); if (m) m.textContent = t; };
+      sb.disabled = true;
+      try { await takeSnapshot(say); if (VIEW === "settings") paintSettings(); }
+      catch (e) { say("Not taken: " + errShort(e)); sb.disabled = false; }
+    });
+  }
+
   // ── STUB VIEWS ──
   function renderStub(which) {
     const map = {
@@ -3462,7 +3682,7 @@ CurrentState
     return "What is known: " + reg + " · " + ids + " · local agents, risk, tools and MCP unknown.";
   }
   function renderView() {
-    if (invMissing() && !all().length) { $("nav").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.getAttribute("data-view") === VIEW)); renderInvStub(); return; }
+    if (invMissing() && !all().length && VIEW !== "settings") { $("nav").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.getAttribute("data-view") === VIEW)); renderInvStub(); return; }
     $("nav").querySelectorAll("button").forEach(b => b.classList.toggle("on", b.getAttribute("data-view") === VIEW));
     $("licenceNote").style.display = VIEW === "overview" ? "" : "none";   // licence chip only on Overview — saves a row elsewhere
     if (VIEW === "overview") renderOverview();
@@ -3470,6 +3690,7 @@ CurrentState
     else if (VIEW === "security") renderSecurity();
     else if (VIEW === "posture") renderPosture();
     else if (VIEW === "monitoring") renderMonitoring();
+    else if (VIEW === "settings") renderSettings();
     else renderStub(VIEW);
   }
   // Overview navigation: every data-f either switches view (view:X) or opens Control plane with a filter applied.
