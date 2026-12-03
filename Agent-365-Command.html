@@ -1183,9 +1183,21 @@
     onProg("Reading licences…");
     // Optional: licence context.
     try {
-      const skus = await gGetAll("/subscribedSkus?$select=skuPartNumber,skuId,prepaidUnits,consumedUnits", ["Organization.Read.All"]);
+      const skus = await gGetAll("/subscribedSkus?$select=skuPartNumber,skuId,prepaidUnits,consumedUnits,servicePlans", ["Organization.Read.All"]);
       out.licence = classifyLicence(skus); out.caps.licence = true;
-    } catch (e) { out.caps.licence = false; }
+    } catch (e) {
+      // The tenant's licences could not be read. The signed-in account's own licences need only User.Read: they
+      // can prove Agent 365 is there, but never that it is not (another account may hold it) — so a miss leaves
+      // the licence unknown rather than "not licensed".
+      out.caps.licence = false;
+      const why = e.status || e.message || "error";
+      let mine = null;
+      try { mine = classifyLicence(await gGetAll("/me/licenseDetails?$select=skuPartNumber,servicePlans", ["User.Read"])); } catch (e2) {}
+      if (mine && mine.agent365) {
+        mine.scope = "user"; out.licence = mine;
+        notePartial("Licences", "Tenant licences not read (" + why + ") — Agent 365 was found on the signed-in account" + (mine.via ? " (" + mine.via + ")" : "") + ". Grant Organization.Read.All for the tenant-wide view.");
+      } else notePartial("Licences", "Licences not read (" + why + ") — whether Agent 365 is licensed is unknown, not “not licensed”. Grant Organization.Read.All.");
+    }
 
     onProg("Checking Conditional Access…");
     // Optional: Conditional Access posture for agents. v1.0 (full conditions, no $select) is the primary read —
@@ -1260,13 +1272,20 @@
     };
   }
 
+  // Agent 365 is sold on its own and inside Microsoft 365 E7. It is recognised from the SKU name (Agent 365, E7)
+  // or from a service plan inside any SKU, so a bundle that carries it counts whatever the bundle is called.
+  // `via` names the SKU it was found in.
   function classifyLicence(skus) {
-    const parts = (skus || []).map(s => String(s.skuPartNumber || "").toUpperCase());
+    const list = (skus || []).map(s => ({ part: String(s.skuPartNumber || "").toUpperCase(),
+      plans: (s.servicePlans || []).filter(x => !x.provisioningStatus || !/disabled/i.test(x.provisioningStatus)).map(x => String(x.servicePlanName || "").toUpperCase()) }));
+    const parts = list.map(x => x.part);
     const has = rx => parts.some(p => rx.test(p));
-    const agent365 = has(/AGENT_?365|AGENT365/) || has(/_E7|FRONTIER/);
+    const A365 = /AGENT[_ ]?365/, E7 = /(^|[_ ])E7($|[_ ])|FRONTIER/;
+    const hit = list.find(x => A365.test(x.part) || E7.test(x.part) || x.plans.some(n => A365.test(n)));
+    const agent365 = !!hit, via = hit ? hit.part : "";
     const e5 = has(/E5|A5|SPE_E5|ENTERPRISEPREMIUM/);
     const mdeP2 = has(/MDATP|DEFENDER|WIN_?DEF_?ATP|THREAT_?INT|E5|E7/);
-    return { agent365, e5, mdeP2, raw: parts };
+    return { agent365, via, e5, mdeP2, raw: parts };
   }
 
   // ════════════════════════════════════════════════════════════════════════
@@ -2202,11 +2221,15 @@
           + oli("Agent 365",
               (() => {
                 const n = A.filter(a => !a.fromEntraOnly).length;
-                if (!DATA.licence) return '<span class="muted">licence not read</span>';
+                // AgentsInfo only returns agents once onboarding is done, so rows there are the evidence when
+                // the licence itself could not be read.
+                if (!DATA.licence) return n && !invMissing()
+                  ? `<span class="v-good" title="Inferred: AgentsInfo returns ${n} agents, which it only does once Agent 365 onboarding is done. The licence itself was not read (Organization.Read.All).">✓ Connected</span> <span class="muted">· licence not read</span>`
+                  : '<span class="muted">licence not read</span>';
                 if (!lic.agent365) return '<span class="v-warn">not licensed</span>';
                 if (invMissing()) return '<span class="muted">inventory not read</span>';
                 if (!n) return '<span class="v-warn">licensed · no agents in AgentsInfo</span>';
-                return `<span class="v-good" title="Inferred: Agent 365 is licensed and AgentsInfo returns ${n} agents.">✓ Connected</span>`;
+                return `<span class="v-good" title="Inferred: Agent 365 is licensed${lic.via ? " (in " + esc(lic.via) + ")" : ""} and AgentsInfo returns ${n} agents.">✓ Connected</span>`;
               })(),
               "Defender lists Agent 365 as a required prerequisite. Its onboarding status in the portal cannot be read from a browser — shown here are the Agent 365 licence (subscribedSkus) and whether AgentsInfo returns agents, which it only does once onboarding is done. <a class=\"plink\" href=\"https://security.microsoft.com/\" target=\"_blank\" rel=\"noopener\">Defender portal ↗</a>")
           + oli("Microsoft 365 connector", '<span id="def-m365" class="muted">reading 7 days…</span>',
@@ -3472,7 +3495,7 @@ CurrentState
     const ln = $("licenceNote");
     if (DATA.licence) {
       const l = DATA.licence;
-      if (l.agent365) ln.innerHTML = `<span class="lic-chip ok" title="Inventory, risk indicators and the security/monitoring layers are all in licence.">● Microsoft Agent 365 licensed</span>`;
+      if (l.agent365) ln.innerHTML = `<span class="lic-chip ok" title="Inventory, risk indicators and the security/monitoring layers are all in licence.">● Microsoft Agent 365 licensed${l.via && !/AGENT[_ ]?365/.test(l.via) ? " · in " + esc(l.via) : ""}${l.scope === "user" ? " · this account" : ""}</span>`;
       else ln.innerHTML = `<span class="lic-chip warn" title="The agent inventory reads fine (Defender for Endpoint P2 + ThreatHunting.Read.All). Defender risk indicators and the Agent-365 security/monitoring layers need Microsoft Agent 365 (E7, or add-on) — shown as N/A, not a false negative.">▲ Agent 365 not licensed${l.e5 ? " · E5 present" : ""} — security layers N/A</span>`;
     } else ln.innerHTML = "";
     const pEl = $("partial");
