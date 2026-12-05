@@ -4320,6 +4320,8 @@
 #view-pqc .pq-cert-item:first-of-type { border-top:none; }
 #view-pqc .pq-cert-name { color:var(--text); font-weight:600; }
 #view-pqc .pq-cert-meta { color:var(--muted); }
+#view-pqc .pq-oschip { font-size:11px; font-weight:700; padding:6px 11px; border:1px solid var(--accent); border-radius:8px; background:rgba(63,169,255,.12); color:var(--text); cursor:pointer; white-space:nowrap; }
+#view-pqc table.pq-tbl tr.pq-caprow td { color:var(--muted); font-size:11px; text-align:center; background:rgba(255,255,255,.015); }
 #view-pqc .pq-tl-cols { display:flex; gap:4px; font-size:10px; line-height:1.4; }
 #view-pqc .pq-tl-cols b { color:var(--text); }
 #view-pqc .pq-sev-low { margin-top:14px; font-size:11px; color:var(--muted); line-height:1.55; }
@@ -34005,9 +34007,10 @@ function pqcCertTally(rows){
     var cl = pqcCertFamily(sig);
     var n = (c.count != null ? c.count : 1);
     var key = cl.family + (bits ? " " + bits : "");
-    if (!groups[key]) groups[key] = { label:key, family:cl.family, bits:bits, vulnerable:cl.vulnerable, n:0, rows:[] };
+    if (!groups[key]) groups[key] = { label:key, family:cl.family, bits:bits, vulnerable:cl.vulnerable, n:0, rows:[], sigs:[] };
     groups[key].n += n;
     groups[key].rows.push(c);
+    if (sig != null && groups[key].sigs.indexOf(sig) < 0) groups[key].sigs.push(sig);   // exact SignatureAlgorithm values, for the scoped lazy drill query
     if (cl.vulnerable === true) vuln += n; else if (cl.vulnerable === false) safe += n; else unknown += n;
     if (pqcWeakHash(sig)) weakHash += n;
   });
@@ -34025,7 +34028,7 @@ function pqcProfileTally(profiles){
   return { profiles:profiles, total:profiles.length, weak:weak.length };
 }
 
-var STATE = { q:"", bucket:"", expanded:{}, certExpanded:{} };   // bucket filter: "" | assessable | capable | notcapable | unknown; expanded: per-device detail; certExpanded: per cert-group detail
+var STATE = { q:"", bucket:"", osFilter:"", expanded:{}, certExpanded:{}, certDetail:{} };   // bucket: ""|assessable|capable|notcapable|unknown; osFilter: a By-OS group label; expanded: per-device detail; certExpanded: open cert groups; certDetail: lazily fetched per-group certs
 var LAST = null;
 
 // ---------- demo data: a representative managed estate ----------
@@ -34100,20 +34103,37 @@ async function collectCerts(){
   try { at = await EP.tokenSilent(["ThreatHunting.Read.All"]); }
   catch(e){ return { rows:null, why:certWhyFrom(e) }; }
   try {
-    // Per-certificate rows (not summarised) so each algorithm group can be expanded to the actual certs. Columns are
-    // the real DeviceTvmCertificateInfo schema (no DeviceName/SubjectName — IssuedTo is a dynamic). Capped for large
-    // tenants; the summary bar/table groups them client-side.
-    var q = "DeviceTvmCertificateInfo | project Thumbprint, FriendlyName, IssuedTo, SignatureAlgorithm, KeySize, ExpirationDate, SubjectType, DeviceId | take 5000";
-    var raw = await EP.net.hunt(q, { token:at, cap:5000, what:"PQC · certificate inventory", label:"Certificate inventory" });
-    var rows = (raw||[]).map(function(x){
-      var to = certDyn(x.IssuedTo);
-      return { sig:x.SignatureAlgorithm, bits:x.KeySize,
-        name:(x.FriendlyName || to || (x.Thumbprint ? "cert " + String(x.Thumbprint).slice(0,12) + "…" : "certificate")),
-        issuedTo:to, expiry:x.ExpirationDate, kind:x.SubjectType, deviceId:x.DeviceId };
-    });
-    return { rows:rows, why:null };
+    // Accurate totals at ANY scale: summarise server-side, so a handful of rows come back however many certificates the
+    // fleet has (the count is never capped by cert volume). The ACTUAL certificates are read lazily, per algorithm group,
+    // only when a row is expanded — see fetchCertGroup.
+    var q = "DeviceTvmCertificateInfo | summarize Certs=count() by SignatureAlgorithm, KeySize";
+    var rows = await EP.net.hunt(q, { token:at, cap:2000, by:"Certs", what:"PQC · certificate inventory", label:"Certificate inventory" });
+    return { rows:(rows||[]).map(function(x){ return { sig:x.SignatureAlgorithm, bits:x.KeySize, count:x.Certs||0 }; }), why:null };
   } catch(e){ return { rows:null, why:certWhyFrom(e) }; }
 }
+// Lazily list the ACTUAL certificates behind one algorithm group, scoped by the exact SignatureAlgorithm values and key
+// size that summarised into it — so the read stays small and exact even in a fleet with millions of certs. Capped at 200.
+async function fetchCertGroup(label){
+  var g = certGroupByLabel(label);
+  if (!g) return { error:"group not found" };
+  try {
+    var at = await EP.tokenSilent(["ThreatHunting.Read.All"]);
+    var sigs = (g.sigs||[]).map(function(s){ return '"' + String(s).replace(/["\\]/g,"") + '"'; });
+    var where = [];
+    if (g.bits != null) where.push('KeySize == "' + g.bits + '"');
+    if (sigs.length) where.push('SignatureAlgorithm in (' + sigs.join(", ") + ')');
+    var q = "DeviceTvmCertificateInfo" + (where.length ? " | where " + where.join(" and ") : "")
+      + " | project Thumbprint, FriendlyName, IssuedTo, SignatureAlgorithm, KeySize, ExpirationDate, SubjectType, DeviceId";
+    var raw = await EP.net.hunt(q, { token:at, cap:200, what:"PQC · certificates · " + label, label:"Certificate detail" });
+    var rows = (raw||[]).map(function(x){ var to = certDyn(x.IssuedTo);
+      return { sig:x.SignatureAlgorithm, bits:x.KeySize, name:(x.FriendlyName || to || (x.Thumbprint ? "cert " + String(x.Thumbprint).slice(0,12) + "…" : "certificate")), issuedTo:to, expiry:x.ExpirationDate, kind:x.SubjectType, deviceId:x.DeviceId }; });
+    return { rows:rows, capped: !!(raw && raw.partial) };
+  } catch(e){ return { error:(e && (e.message || String(e))) || "could not read" }; }
+}
+// The cert-group object for a label, taken from the last render's tally (certPanel stores it on D).
+function certGroupByLabel(label){ return ((LAST && LAST.certTally && LAST.certTally.groups) || []).filter(function(x){ return x.label === label; })[0] || null; }
+// A group already carries its own per-certificate rows (demo mode), so it can expand with no live query.
+function certGroupEager(g){ return !!(g && g.rows && g.rows.length === g.n && g.n > 0 && g.rows[0] && g.rows[0].name); }
 // Intune certificate-issuance profiles (SCEP / PKCS, all platforms) — what the fleet is still being issued.
 // Read-only via DeviceManagementConfiguration.Read.All (already an Endpoint scope). The @odata.type identifies a
 // cert profile and carries keySize / hashAlgorithm for SCEP. Optional → { rows, why }.
@@ -34222,14 +34242,17 @@ function render(D){
 }
 function toolsHtml(){
   function b(k,l){ return '<button data-bk="' + k + '" class="' + (STATE.bucket===k?'on':'') + '">' + l + '</button>'; }
+  var osChip = STATE.osFilter ? '<button class="pq-oschip" data-osclear="1">OS: ' + esc(STATE.osFilter) + ' ✕</button>' : '';
   return '<div class="pq-tools">'
     + '<input id="pq-q" type="search" placeholder="Filter devices…" value="' + esc(STATE.q) + '">'
+    + osChip
     + '<div class="pq-toggle">' + b("","All") + b("capable","Capable") + b("notcapable","Not capable") + b("unknown","Unknown") + '</div>'
     + '</div>';
 }
 function deviceTable(t){
   var q = STATE.q.trim().toLowerCase();
   var rows = t.rows.filter(function(r){
+    if (STATE.osFilter && r.label !== STATE.osFilter) return false;
     if (STATE.bucket === "assessable") { if (r.bucket === "unknown") return false; }
     else if (STATE.bucket && r.bucket !== STATE.bucket) return false;
     if (q && (r.name + " " + r.os + " " + r.osVersion + " " + r.label).toLowerCase().indexOf(q) < 0) return false;
@@ -34239,7 +34262,8 @@ function deviceTable(t){
   rows.sort(function(a,b){ return (order[a.bucket]-order[b.bucket]) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()); });
   if (!rows.length) return '<div class="pq-empty">No devices match this filter.</div>';
   var badge = { capable:"Capable", notcapable:"Not capable", unknown:"Unknown" };
-  var body = rows.map(function(r){
+  var CAP = 300, total = rows.length, shown = rows.slice(0, CAP);   // cap the DOM in big fleets; counts/rollup upstream stay accurate
+  var body = shown.map(function(r){
     var key = devKey(r);
     var open = !!STATE.expanded[key];
     var row = '<tr class="pq-row' + (open?' open':'') + '" data-dev="' + esc(key) + '">'
@@ -34251,7 +34275,8 @@ function deviceTable(t){
     if (open) row += '<tr class="pq-detail"><td colspan="5">' + devDetail(r) + '</td></tr>';
     return row;
   }).join("");
-  return '<table class="pq-tbl"><thead><tr><th>Device</th><th>OS</th><th>Build</th><th>Readiness</th><th>Why</th></tr></thead><tbody>' + body + '</tbody></table>';
+  var capNote = total > CAP ? '<tr class="pq-caprow"><td colspan="5">Showing the first ' + CAP + ' of ' + total + ' devices — search, pick a readiness value, or click a group under “By operating system” to narrow.</td></tr>' : '';
+  return '<table class="pq-tbl"><thead><tr><th>Device</th><th>OS</th><th>Build</th><th>Readiness</th><th>Why</th></tr></thead><tbody>' + body + capNote + '</tbody></table>';
 }
 // Stable per-device key for the expand state (name alone can collide).
 function devKey(r){ return (r.name||"") + "|" + (r.osVersion||""); }
@@ -34330,11 +34355,13 @@ function buildByBuild(t){
   arr.sort(function(a,b){ return (ord[a.bucket]-ord[b.bucket]) || (b.n-a.n) || a.label.localeCompare(b.label); });
   var badge = { capable:"Capable", notcapable:"Not capable", unknown:"Unknown" };
   var body = arr.map(function(g){
-    return '<tr><td>' + esc(g.label) + '</td><td class="mono" style="text-align:right">' + g.n + '</td>'
+    var on = STATE.osFilter === g.label;
+    return '<tr class="pq-row pq-osrow' + (on ? ' open' : '') + '" data-os="' + esc(g.label) + '">'
+      + '<td><span class="pq-chev">▸</span> ' + esc(g.label) + '</td><td class="mono" style="text-align:right">' + g.n + '</td>'
       + '<td><span class="pq-badge ' + g.bucket + '">' + badge[g.bucket] + '</span></td></tr>';
   }).join('');
   return '<div class="pq-card" style="margin-bottom:14px">'
-    + '<div class="pq-card-h"><h3>By operating system</h3><span class="cardsub">' + arr.length + ' build group' + (arr.length===1?'':'s') + '</span></div>'
+    + '<div class="pq-card-h"><h3>By operating system</h3><span class="cardsub">' + arr.length + ' build group' + (arr.length===1?'':'s') + ' · click to list devices</span></div>'
     + '<table class="pq-tbl" style="margin-top:8px"><thead><tr><th>Operating system</th><th style="text-align:right">Devices</th><th>Readiness</th></tr></thead><tbody>' + body + '</tbody></table>'
   + '</div>';
 }
@@ -34357,10 +34384,11 @@ function certPanel(D){
   var rows = D ? D.certs : null;
   if (!rows || !rows.length) return head + '<div class="pq-subnote">No certificates were returned from the Defender inventory for this tenant.</div>';
   var ct = pqcCertTally(rows);
+  if (D) D.certTally = ct;   // so the lazy drill-down can find a group's exact sigs/bits by label
   var grad = pqFlowGrad(ct.groups.map(function(g){ return { n:g.n, hex:(g.vulnerable===true?'#FFC15E':g.vulnerable===false?'#5EE6B0':'#5A7097') }; })) || 'linear-gradient(90deg,#2A3A57,#2A3A57)';
   var badge = function(v){ return v===true ? ['notcapable','Quantum-vulnerable'] : v===false ? ['capable','Quantum-safe'] : ['unknown','Unknown']; };
   var body = ct.groups.map(function(g){ var b = badge(g.vulnerable);
-    var canOpen = g.rows && g.rows.length === g.n && g.n > 0 && g.rows[0] && g.rows[0].name;   // per-cert detail available
+    var canOpen = g.n > 0;   // expandable → eager rows (demo) or a lazy scoped fetch (live)
     var open = canOpen && !!STATE.certExpanded[g.label];
     var row = '<tr class="pq-row' + (canOpen ? '' : ' pq-static') + (open ? ' open' : '') + '"' + (canOpen ? ' data-cert="' + esc(g.label) + '"' : '') + '>'
       + '<td>' + (canOpen ? '<span class="pq-chev">▸</span> ' : '') + esc(g.label) + '</td>'
@@ -34380,15 +34408,25 @@ function certPanel(D){
 }
 // The actual certificates behind one algorithm group, listed on expand (name / subject / type / expiry).
 function certGroupDetail(g){
+  if (certGroupEager(g)) return certList(g.rows, g, false);         // demo: the certs are already in hand
+  var cached = STATE.certDetail[g.label];                           // live: fetched lazily on first expand
+  if (cached === undefined) return '<div class="pq-cert-list"><span class="pq-cert-meta">Loading certificates…</span></div>';
+  if (cached && cached.error) return '<div class="pq-cert-list"><span class="pq-cert-meta">Could not list these certificates (' + esc(cached.error) + ').</span></div>';
+  return certList((cached && cached.rows) || [], g, !!(cached && cached.capped));
+}
+function certList(rows, g, capped){
   var CAP = 200;
-  var items = g.rows.slice(0, CAP).map(function(c){
+  var items = rows.slice(0, CAP).map(function(c){
     var to = (c.issuedTo && c.issuedTo !== c.name) ? '<span class="pq-cert-meta">' + esc(c.issuedTo) + '</span>' : '';
     var kind = c.kind ? '<span class="pq-cert-meta">' + esc(c.kind) + '</span>' : '';
     var exp = c.expiry ? '<span class="pq-cert-meta">expires ' + esc(certDate(c.expiry)) + '</span>' : '';
     return '<div class="pq-cert-item"><span class="pq-cert-name">' + esc(c.name || 'certificate') + '</span>' + to + kind + exp + '</div>';
   }).join('');
-  var more = g.rows.length > CAP ? '<div class="pq-cert-meta" style="margin-top:7px">+' + (g.rows.length - CAP) + ' more…</div>' : '';
-  return '<div class="pq-cert-list"><b>' + g.n + ' ' + esc(g.label) + ' certificate' + (g.n===1?'':'s') + '</b>' + items + more + '</div>';
+  var shown = Math.min(rows.length, CAP);
+  var note = (capped || g.n > rows.length)
+    ? '<div class="pq-cert-meta" style="margin-top:7px">Showing ' + shown + ' of ' + g.n + ' — open this group in Defender for the full list.</div>'
+    : (rows.length > CAP ? '<div class="pq-cert-meta" style="margin-top:7px">+' + (rows.length - CAP) + ' more…</div>' : '');
+  return '<div class="pq-cert-list"><b>' + g.n + ' ' + esc(g.label) + ' certificate' + (g.n===1?'':'s') + '</b>' + items + note + '</div>';
 }
 // Best-effort date trim for a certificate ExpirationDate string.
 function certDate(s){ var d = new Date(s); return isNaN(d.getTime()) ? String(s).slice(0,10) : d.toISOString().slice(0,10); }
@@ -34433,13 +34471,16 @@ function wire(root){
   root.querySelectorAll(".pq-funnel .f.clk").forEach(function(el){
     el.addEventListener("click", function(){
       var b = el.getAttribute("data-fbucket");
-      STATE.bucket = (STATE.bucket === b ? "" : b);
+      STATE.bucket = (STATE.bucket === b ? "" : b); STATE.osFilter = "";
       if (LAST) render(LAST);
       var d = document.getElementById("pq-devwrap"); if (d && d.scrollIntoView) d.scrollIntoView({ behavior:"smooth", block:"center" });
     });
   });
   root.querySelectorAll(".pq-toggle button").forEach(function(el){
-    el.addEventListener("click", function(){ STATE.bucket = el.getAttribute("data-bk"); if (LAST) render(LAST); });
+    el.addEventListener("click", function(){ STATE.bucket = el.getAttribute("data-bk"); STATE.osFilter = ""; if (LAST) render(LAST); });
+  });
+  root.querySelectorAll("[data-osclear]").forEach(function(el){
+    el.addEventListener("click", function(){ STATE.osFilter = ""; if (LAST) render(LAST); });
   });
   var q = root.querySelector("#pq-q");
   if (q) q.addEventListener("input", function(){ STATE.q = q.value;
@@ -34456,6 +34497,13 @@ function wire(root){
     root.addEventListener("click", function(ev){
       var tr = ev.target && ev.target.closest ? ev.target.closest("tr.pq-row") : null;
       if (!tr) return;
+      var okey = tr.getAttribute("data-os");
+      if (okey != null) {
+        STATE.osFilter = (STATE.osFilter === okey ? "" : okey); STATE.bucket = "";
+        if (LAST) render(LAST);
+        var dv = document.getElementById("pq-devwrap"); if (dv && dv.scrollIntoView) dv.scrollIntoView({ behavior:"smooth", block:"center" });
+        return;
+      }
       var dkey = tr.getAttribute("data-dev");
       if (dkey != null) {
         STATE.expanded[dkey] = !STATE.expanded[dkey];
@@ -34464,7 +34512,16 @@ function wire(root){
         return;
       }
       var ckey = tr.getAttribute("data-cert");
-      if (ckey != null) { STATE.certExpanded[ckey] = !STATE.certExpanded[ckey]; if (LAST) render(LAST); }
+      if (ckey != null) {
+        var opening = !STATE.certExpanded[ckey];
+        STATE.certExpanded[ckey] = opening;
+        if (opening && STATE.certDetail[ckey] === undefined && LAST && !certGroupEager(certGroupByLabel(ckey))) {
+          render(LAST);   // paint the loading state immediately, then fetch
+          fetchCertGroup(ckey).then(function(res){ STATE.certDetail[ckey] = res || { rows:[] }; if (LAST) render(LAST); });
+          return;
+        }
+        if (LAST) render(LAST);
+      }
     });
   }
 }
