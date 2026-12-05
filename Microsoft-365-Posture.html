@@ -34053,8 +34053,9 @@ function demoDevices(){
 // Representative Defender certificate inventory (grouped) + Intune issuance profiles for demo mode.
 function demoCerts(){
   var out = [];
+  var devs = ["CONTOSO-NUC","CONTOSO-WS01","CONTOSO-LT14","CONTOSO-LT07","CONTOSO-SRV00"];
   // Per-certificate rows (the live shape): the view groups them for the summary bar/table and lists them on expand.
-  function add(sig, bits, base, to, expiry, kind, n){ for (var i=0;i<n;i++) out.push({ sig:sig, bits:bits, name:base + " " + (i+1), issuedTo:to, expiry:expiry, kind:kind }); }
+  function add(sig, bits, base, to, expiry, kind, n){ for (var i=0;i<n;i++) out.push({ sig:sig, bits:bits, name:base + " " + (i+1), issuedTo:to, expiry:expiry, kind:kind, device:devs[i % devs.length] }); }
   add("sha256RSA",   2048, "Corp device cert",  "CN=CONTOSO-WS",         "2027-03-14", "End entity", 12);
   add("sha256RSA",   4096, "Issuing CA",        "CN=Contoso Issuing CA", "2031-01-09", "CA",          3);
   add("sha256ECDSA",  256, "Wi-Fi client cert", "CN=wifi.contoso",       "2026-11-02", "End entity",  6);
@@ -34096,7 +34097,12 @@ async function collect(){
 function certDyn(v){
   if (v == null) return "";
   if (typeof v === "string") return v;
-  try { return v.CN || v.Cn || v.cn || v.Name || JSON.stringify(v).slice(0,80); } catch(e){ return String(v); }
+  try {
+    var named = v.CommonName || v.commonName || v.CN || v.Cn || v.cn || v.Name || v.name;
+    if (named) return named;
+    for (var k in v) { if (k !== "@odata.type" && typeof v[k] === "string" && v[k]) return v[k]; }   // first real field — never dump the raw JSON / @odata.type
+    return "";
+  } catch(e){ return ""; }
 }
 async function collectCerts(){
   var at;
@@ -34116,19 +34122,30 @@ async function collectCerts(){
 async function fetchCertGroup(label){
   var g = certGroupByLabel(label);
   if (!g) return { error:"group not found" };
-  try {
-    var at = await EP.tokenSilent(["ThreatHunting.Read.All"]);
-    var sigs = (g.sigs||[]).map(function(s){ return '"' + String(s).replace(/["\\]/g,"") + '"'; });
-    var where = [];
-    if (g.bits != null) where.push('KeySize == "' + g.bits + '"');
-    if (sigs.length) where.push('SignatureAlgorithm in (' + sigs.join(", ") + ')');
-    var q = "DeviceTvmCertificateInfo" + (where.length ? " | where " + where.join(" and ") : "")
-      + " | project Thumbprint, FriendlyName, IssuedTo, SignatureAlgorithm, KeySize, ExpirationDate, SubjectType, DeviceId";
-    var raw = await EP.net.hunt(q, { token:at, cap:200, what:"PQC · certificates · " + label, label:"Certificate detail" });
-    var rows = (raw||[]).map(function(x){ var to = certDyn(x.IssuedTo);
-      return { sig:x.SignatureAlgorithm, bits:x.KeySize, name:(x.FriendlyName || to || (x.Thumbprint ? "cert " + String(x.Thumbprint).slice(0,12) + "…" : "certificate")), issuedTo:to, expiry:x.ExpirationDate, kind:x.SubjectType, deviceId:x.DeviceId }; });
-    return { rows:rows, capped: !!(raw && raw.partial) };
-  } catch(e){ return { error:(e && (e.message || String(e))) || "could not read" }; }
+  var at;
+  try { at = await EP.tokenSilent(["ThreatHunting.Read.All"]); }
+  catch(e){ return { error:(e && (e.message || String(e))) || "could not read" }; }
+  var sigs = (g.sigs||[]).map(function(s){ return '"' + String(s).replace(/["\\]/g,"") + '"'; });
+  var where = [];
+  if (g.bits != null) where.push('KeySize == "' + g.bits + '"');
+  if (sigs.length) where.push('SignatureAlgorithm in (' + sigs.join(", ") + ')');
+  var base = "DeviceTvmCertificateInfo" + (where.length ? " | where " + where.join(" and ") : "");
+  var cols = "Thumbprint, FriendlyName, IssuedTo, SignatureAlgorithm, KeySize, ExpirationDate, SubjectType, DeviceId";
+  // "Where in use" = resolve each DeviceId to a device name via DeviceInfo (Defender's own). DeviceInfo is absent in the
+  // Defender for Business schema, so if the join read fails, fall back to a no-join read and show the device id instead.
+  var withJoin = base + " | join kind=leftouter (DeviceInfo | summarize arg_max(Timestamp, DeviceName) by DeviceId) on DeviceId | project " + cols + ", DeviceName";
+  var noJoin = base + " | project " + cols;
+  var opt = { token:at, cap:200, what:"PQC · certificates · " + label, label:"Certificate detail" };
+  var raw;
+  try { raw = await EP.net.hunt(withJoin, opt); }
+  catch(e){ try { raw = await EP.net.hunt(noJoin, opt); } catch(e2){ return { error:(e2 && (e2.message || String(e2))) || "could not read" }; } }
+  var rows = (raw||[]).map(function(x){ var to = certDyn(x.IssuedTo);
+    return { sig:x.SignatureAlgorithm, bits:x.KeySize,
+      name:(x.FriendlyName || to || (x.Thumbprint ? "cert " + String(x.Thumbprint).slice(0,12) + "…" : "certificate")),
+      issuedTo:to, expiry:x.ExpirationDate, kind:x.SubjectType, deviceId:x.DeviceId,
+      device:(x.DeviceName || (x.DeviceId ? String(x.DeviceId).slice(0,12) + "…" : "")) };
+  });
+  return { rows:rows, capped: !!(raw && raw.partial) };
 }
 // The cert-group object for a label, taken from the last render's tally (certPanel stores it on D).
 function certGroupByLabel(label){ return ((LAST && LAST.certTally && LAST.certTally.groups) || []).filter(function(x){ return x.label === label; })[0] || null; }
@@ -34418,9 +34435,10 @@ function certList(rows, g, capped){
   var CAP = 200;
   var items = rows.slice(0, CAP).map(function(c){
     var to = (c.issuedTo && c.issuedTo !== c.name) ? '<span class="pq-cert-meta">' + esc(c.issuedTo) + '</span>' : '';
+    var dev = c.device ? '<span class="pq-cert-meta">on <b style="color:var(--text)">' + esc(c.device) + '</b></span>' : '';
     var kind = c.kind ? '<span class="pq-cert-meta">' + esc(c.kind) + '</span>' : '';
     var exp = c.expiry ? '<span class="pq-cert-meta">expires ' + esc(certDate(c.expiry)) + '</span>' : '';
-    return '<div class="pq-cert-item"><span class="pq-cert-name">' + esc(c.name || 'certificate') + '</span>' + to + kind + exp + '</div>';
+    return '<div class="pq-cert-item"><span class="pq-cert-name">' + esc(c.name || 'certificate') + '</span>' + to + dev + kind + exp + '</div>';
   }).join('');
   var shown = Math.min(rows.length, CAP);
   var note = (capped || g.n > rows.length)
