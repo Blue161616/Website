@@ -4352,6 +4352,17 @@
 #view-pqc .pq-licbanner-h b { font-size:12.5px; color:var(--text); }
 #view-pqc .pq-big { font-size:22px; font-weight:800; color:var(--text); font-variant-numeric:tabular-nums; }
 #view-pqc .pq-big-l { font-size:10.5px; color:var(--muted); margin-left:7px; }
+#view-pqc .pq-tabs { display:flex; gap:4px; border-bottom:1px solid var(--border); margin:16px 0 14px; }
+#view-pqc .pq-tab { display:inline-flex; align-items:center; gap:7px; font-size:12.5px; font-weight:700; padding:9px 15px; background:none; border:none; border-bottom:2px solid transparent; color:var(--muted); cursor:pointer; margin-bottom:-1px; }
+#view-pqc .pq-tab:hover { color:var(--text); }
+#view-pqc .pq-tab.on { color:var(--text); border-bottom-color:var(--accent); }
+#view-pqc .pq-tab-n { font-size:10.5px; font-weight:800; padding:1px 7px; border-radius:999px; background:var(--card); border:1px solid var(--border); color:var(--muted); font-variant-numeric:tabular-nums; }
+#view-pqc .pq-tab.on .pq-tab-n { background:rgba(63,169,255,.14); border-color:var(--accent); color:var(--text); }
+#view-pqc .pq-certq { width:100%; box-sizing:border-box; margin:8px 0 2px; padding:7px 10px; border:1px solid var(--border); border-radius:8px; background:var(--card); color:var(--text); font-size:12px; }
+#view-pqc .pq-mini { height:8px; border-radius:999px; background:var(--border); overflow:hidden; }
+#view-pqc .pq-mini-fill { height:100%; border-radius:999px; background:linear-gradient(90deg,#FFC15E,#FF4D6D); }
+#view-pqc .pq-morebtn { font-size:11px; font-weight:700; padding:5px 12px; border:1px solid var(--border); border-radius:8px; background:var(--card); color:var(--accent); cursor:pointer; }
+#view-pqc .pq-morebtn:hover { border-color:var(--accent); }
 /* ================= view: asropt ================= */
 #view-asropt .hidden { display: none !important; }
 #view-asropt .opt-hero { border: 1px solid var(--border); border-radius: 16px; padding: 16px 24px; margin-bottom: 4px;
@@ -34115,6 +34126,27 @@ function pqcProfileTally(profiles){
   var weak = profiles.filter(function(p){ var b = pqcKeyBits(p.keySize); return (b != null && b < 2048) || /sha-?1/i.test(String(p.hashAlgorithm||"")); });
   return { profiles:profiles, total:profiles.length, weak:weak.length };
 }
+// Per-device migration-workload pivot (pure). Live mode hands this a server-summarised top-N (D.certDevices, each
+// { device, leaf, longLived }). Demo / per-cert mode has no such summary, so derive it from the per-cert rows:
+// count each device's DEPLOYED (leaf, not root/CA) certs that are valid past 2030 — the ones needing PQC re-issue.
+// Returns a ranked array (heaviest first). Scales because live never ships more than the top-N rows, whatever the
+// fleet's total cert count.
+function pqcCertDevicePivot(D){
+  if (D && D.certDevices && D.certDevices.length)
+    return D.certDevices.slice().sort(function(a,b){ return (b.leaf||0)-(a.leaf||0) || String(a.device).localeCompare(String(b.device)); });
+  var rows = D ? D.certs : null;
+  if (!rows || !rows.length || rows[0].count != null) return [];   // summarise shape carries no per-device info
+  var byDev = {};
+  rows.forEach(function(c){
+    var dev = c.device; if (!dev) return;
+    if (pqcIsInfraCert(c.kind)) return;                 // roots/CAs are not a per-device action
+    if (!pqcCertLongLived(c.expiry)) return;            // short-lived certs retire before the deadline on their own
+    if (!byDev[dev]) byDev[dev] = { device:dev, leaf:0, longLived:0 };
+    byDev[dev].leaf++; byDev[dev].longLived++;
+  });
+  return Object.keys(byDev).map(function(k){ return byDev[k]; })
+    .sort(function(a,b){ return (b.leaf-a.leaf) || a.device.localeCompare(b.device); });
+}
 
 // Shared labels for the four device states, and the one concrete action each implies.
 var PQ_STATE = { enabled:"Enabled", capable:"Capable · off", notcapable:"Not capable", unknown:"Not assessed" };
@@ -34124,7 +34156,12 @@ var PQ_ACTION = {
   notcapable:{ t:"Upgrade the OS", s:"no PQC path" },
   unknown:   { t:"Vendor-tracked", s:"not assessed here" }
 };
-var STATE = { q:"", bucket:"", osFilter:"", expanded:{}, certExpanded:{}, certDetail:{} };   // bucket: ""|assessable|capable|notcapable|unknown; osFilter: a By-OS group label; expanded: per-device detail; certExpanded: open cert groups; certDetail: lazily fetched per-group certs
+var STATE = { tab:"crypto", q:"", bucket:"", osFilter:"", expanded:{}, certExpanded:{}, certDetail:{}, certQ:"", certPivotN:15, certListN:{} };
+// tab: crypto|os|devices (which panel is shown under the pinned summary); q: device search; bucket: ""|assessable|capable|notcapable|unknown;
+// osFilter: a By-OS group label; expanded: per-device detail; certExpanded: open cert groups; certDetail: lazily fetched per-group certs;
+// certQ: filters the Crypto tab's device-pivot by name; certPivotN: how many pivot rows are shown (paged); certListN: per-group "show more" cap.
+var CERT_PIVOT_PAGE = 15;   // device-pivot rows per page
+var CERT_LIST_PAGE = 50;    // certs listed per "show more" step inside an expanded group
 var LAST = null;
 
 // ---------- demo data: a representative managed estate ----------
@@ -34173,7 +34210,7 @@ function demoProfiles(){
     { name:"S/MIME (PKCS)",        kind:"PKCS", platform:"Windows", keySize:null,       hashAlgorithm:null }
   ];
 }
-var DEMO = { live:false, devices: demoDevices(), certs: demoCerts(), certWhy:null, profiles: demoProfiles(), profileWhy:null };
+var DEMO = { live:false, devices: demoDevices(), certs: demoCerts(), certWhy:null, certDevices:null, profiles: demoProfiles(), profileWhy:null };
 var NEEDS = { needs:true };
 
 // ---------- live Graph collection ----------
@@ -34184,9 +34221,10 @@ async function collect(){
   var path = "/deviceManagement/managedDevices?$select=id,deviceName,operatingSystem,osVersion&$top=200";
   var devices = await EP.net.getAll(path, ["DeviceManagementManagedDevices.Read.All"], { label:"Graph" });
   var D = { live:true, devices:(devices||[]).map(function(d){ return { deviceName:d.deviceName, operatingSystem:d.operatingSystem, osVersion:d.osVersion }; }) };
-  var layers = await Promise.all([ collectCerts(), collectProfiles() ]);
+  var layers = await Promise.all([ collectCerts(), collectProfiles(), collectCertDevices() ]);
   D.certs = layers[0].rows; D.certWhy = layers[0].why;
   D.profiles = layers[1].rows; D.profileWhy = layers[1].why;
+  D.certDevices = layers[2].rows;   // per-device migration-workload pivot (null when cert inventory is dark)
   return D;
 }
 // Defender Vulnerability Management certificate inventory (DeviceTvmCertificateInfo, advanced hunting) — the only
@@ -34218,6 +34256,30 @@ async function collectCerts(){
     var rows = await EP.net.hunt(q, { token:at, cap:2000, by:"Certs", what:"PQC · certificate inventory", label:"Certificate inventory" });
     return { rows:(rows||[]).map(function(x){ return { sig:x.SignatureAlgorithm, bits:x.KeySize, subjectType:x.SubjectType, count:x.Certs||0, longLived:x.LongLived||0 }; }), why:null };
   } catch(e){ return { rows:null, why:certWhyFrom(e) }; }
+}
+// Per-device migration-workload pivot — the scalable answer to "a flat cert list does not scale". Summarises
+// server-side so the read is a bounded top-N however many certificates the fleet has: for each device, how many
+// LONG-LIVED (valid past 2030) DEPLOYED (leaf, not root/CA) certificates it holds — the certs that must be
+// re-issued on a PQC algorithm before the NIST deadline. Ranked, so the heaviest machines surface first.
+// Optional → { rows } (null when the cert inventory is dark); each row { device, leaf, longLived, deviceId }.
+async function collectCertDevices(){
+  var at;
+  try { at = await EP.tokenSilent(["ThreatHunting.Read.All"]); }
+  catch(e){ return { rows:null }; }
+  // Roots/CAs are OS-shipped trust anchors, not a per-device action — exclude them so the ranking reflects real work.
+  var base = "DeviceTvmCertificateInfo | where ExpirationDate > datetime(2031-01-01)"
+    + " | summarize LongLived=count(), Roots=countif(SubjectType in~ ('Root','CA','Intermediate','Certificate Authority','Authority')) by DeviceId"
+    + " | extend Leaf = LongLived - Roots | where Leaf > 0 | top 200 by Leaf";
+  var withJoin = base + " | join kind=leftouter (DeviceInfo | summarize arg_max(Timestamp, DeviceName) by DeviceId) on DeviceId | project DeviceId, DeviceName, Leaf, LongLived";
+  var noJoin = base + " | project DeviceId, Leaf, LongLived";
+  var opt = { token:at, cap:200, by:"Leaf", what:"PQC · per-device migration workload", label:"Cert device pivot" };
+  var raw;
+  try { raw = await EP.net.hunt(withJoin, opt); }
+  catch(e){ try { raw = await EP.net.hunt(noJoin, opt); } catch(e2){ return { rows:null }; } }
+  return { rows:(raw||[]).map(function(x){
+    return { device:(x.DeviceName || (x.DeviceId ? String(x.DeviceId).slice(0,12) + "…" : "(unknown device)")),
+      deviceId:x.DeviceId, leaf:x.Leaf||0, longLived:x.LongLived||0 };
+  }) };
 }
 // Lazily list the ACTUAL certificates behind one algorithm group, scoped by the exact SignatureAlgorithm values and key
 // size that summarised into it — so the read stays small and exact even in a fleet with millions of certs. Capped at 200.
@@ -34351,16 +34413,33 @@ function render(D){
   var html = ''
     + '<div class="pq-grid-top">' + buildHero(t, gaugeHtml, lede) + buildTimeline() + '</div>'
     + '<div class="pq-grid-main">'
-    +   '<div>' + buildCrypto(D) + buildByBuild(t)
-    +     '<details class="pq-fold" open><summary><span class="pq-fold-lbl">Devices</span><span class="cardsub">' + t.total + ' managed device' + (t.total===1?'':'s') + '</span></summary>'
-    +       '<div class="pq-fold-body">' + toolsHtml() + '<div id="pq-devwrap">' + deviceTable(t) + '</div></div>'
-    +     '</details>'
-    +   '</div>'
+    +   '<div>' + buildTabs(t, D) + '<div class="pq-tabpanel">' + buildTabPanel(t, D) + '</div></div>'
     +   '<div class="pq-side">' + buildWhy() + buildHow(t) + '</div>'
     + '</div>'
     + '<div class="pq-note" style="margin-top:16px">' + esc(srcLine) + ' Classification is read purely from <span class="mono">operatingSystem</span> + <span class="mono">osVersion</span>; no device is probed and no new Graph permission is used.</div>';
   root.innerHTML = html;
   wire(root);
+}
+// Three top-level tabs under the pinned readiness summary, so each panel scales on its own instead of one long scroll.
+function buildTabs(t, D){
+  function tb(k, l, count){
+    return '<button class="pq-tab' + (STATE.tab===k?' on':'') + '" data-tab="' + k + '">' + l
+      + (count!=null ? '<span class="pq-tab-n">' + count + '</span>' : '') + '</button>';
+  }
+  var osGroups = {}; (t.rows||[]).forEach(function(r){ osGroups[r.bucket + '|' + r.label] = 1; });
+  return '<div class="pq-tabs" role="tablist">'
+    + tb("crypto", "Cryptography in use")
+    + tb("os", "Operating system", Object.keys(osGroups).length)
+    + tb("devices", "Devices", t.total)
+    + '</div>';
+}
+function buildTabPanel(t, D){
+  if (STATE.tab === "os") return buildByBuild(t);
+  if (STATE.tab === "devices")
+    return '<div class="pq-card" style="margin:0">'
+      + '<div class="pq-card-h"><h3>Devices</h3><span class="cardsub">' + t.total + ' managed device' + (t.total===1?'':'s') + '</span></div>'
+      + toolsHtml() + '<div id="pq-devwrap">' + deviceTable(t) + '</div></div>';
+  return buildCrypto(D);
 }
 function toolsHtml(){
   function b(k,l){ return '<button data-bk="' + k + '" class="' + (STATE.bucket===k?'on':'') + '">' + l + '</button>'; }
@@ -34525,8 +34604,43 @@ function buildCrypto(D){
     + '<p>OS build says which devices <b>can</b> negotiate post-quantum TLS. These two signals show what <b>classical</b> public-key cryptography (RSA / ECC) is actually deployed and still being issued — the migration inventory.</p>'
     + '<p class="pq-sev-low" style="margin-top:8px"><b>Certificates authenticate; they are not "harvest now, decrypt later".</b> That risk is about <b>key exchange</b> (recorded traffic decrypted later). A certificate proves identity and signs the handshake — it is not retroactively exposed, so these counts are a <b>migration schedule</b>, not live exposure. A cert only needs re-issuing on a PQC algorithm before it must stay trustworthy past 2030.</p>'
     + certPanel(D)
+    + certDevicePanel(D)
     + profilePanel(D)
   + '</div>';
+}
+// Per-device migration workload — the scalable pivot. A flat list of every certificate does not scale; this ranks
+// devices by how many long-lived DEPLOYED (leaf) certs they hold, so remediation is per-machine. Searchable + paged.
+function certDevicePanel(D){
+  var pivot = pqcCertDevicePivot(D);
+  if (!pivot.length) return '';   // nothing long-lived/leaf, or no per-device signal available — just omit the panel
+  var head = '<div class="pq-how-lbl" style="margin-top:16px">Migration workload by device · long-lived deployed certificates</div>';
+  var note = '<div class="pq-how-note">Roots / CAs are excluded — these are the deployed (leaf) certificates valid past 2030 that must be re-issued on a PQC algorithm, counted per device so the heaviest machines come first.' + (pivot.length >= 200 ? ' Showing the top 200 devices by workload.' : '') + '</div>';
+  // Search input kept OUTSIDE the re-rendered table wrapper so focus/caret survive a filter keystroke (same pattern
+  // as the device list's #pq-q / #pq-devwrap split).
+  return head + note
+    + '<input id="pq-certq" type="search" class="pq-certq" placeholder="Filter devices by name…" value="' + esc(STATE.certQ||"") + '">'
+    + '<div id="pq-certpivot">' + certPivotTable(D) + '</div>';
+}
+// Just the ranked table (re-rendered on its own when the Crypto device filter changes).
+function certPivotTable(D){
+  var pivot = pqcCertDevicePivot(D);
+  var q = (STATE.certQ||"").trim().toLowerCase();
+  var filtered = q ? pivot.filter(function(r){ return String(r.device).toLowerCase().indexOf(q) >= 0; }) : pivot;
+  var max = pivot.reduce(function(m,r){ return Math.max(m, r.leaf||0); }, 0) || 1;
+  var N = STATE.certPivotN || CERT_PIVOT_PAGE;
+  var shown = filtered.slice(0, N);
+  var body = shown.map(function(r){
+    var pct = Math.round((r.leaf||0)/max*100);
+    return '<tr><td>' + esc(r.device) + '</td>'
+      + '<td style="width:46%"><div class="pq-mini"><div class="pq-mini-fill" style="width:' + pct + '%"></div></div></td>'
+      + '<td class="mono" style="text-align:right">' + (r.leaf||0) + '</td></tr>';
+  }).join('');
+  var more = filtered.length > N
+    ? '<tr class="pq-caprow"><td colspan="3"><button class="pq-morebtn" data-certmore="1">Show ' + Math.min(CERT_PIVOT_PAGE, filtered.length - N) + ' more of ' + filtered.length + ' devices</button></td></tr>'
+    : '';
+  if (!shown.length) return '<div class="pq-empty" style="padding:10px 0">No device matches “' + esc(STATE.certQ) + '”.</div>';
+  return '<table class="pq-tbl" style="margin-top:6px"><thead><tr><th>Device</th><th>Workload</th><th style="text-align:right">Long-lived leaf certs</th></tr></thead><tbody>'
+    + body + more + '</tbody></table>';
 }
 // Defender VM certificate inventory, or an honest note on why it is dark.
 function certPanel(D){
@@ -34575,19 +34689,23 @@ function certGroupDetail(g){
   return certList((cached && cached.rows) || [], g, !!(cached && cached.capped));
 }
 function certList(rows, g, capped){
-  var CAP = 200;
-  var items = rows.slice(0, CAP).map(function(c){
+  // Page the DOM: render CERT_LIST_PAGE at a time (a group can hold hundreds of certs; several open at once is heavy).
+  var N = STATE.certListN[g.label] || CERT_LIST_PAGE;
+  var items = rows.slice(0, N).map(function(c){
     var to = (c.issuedTo && c.issuedTo !== c.name) ? '<span class="pq-cert-meta">' + esc(c.issuedTo) + '</span>' : '';
     var dev = c.device ? '<span class="pq-cert-meta">on <b style="color:var(--text)">' + esc(c.device) + '</b></span>' : '';
     var kind = c.kind ? '<span class="pq-cert-meta">' + esc(c.kind) + '</span>' : '';
     var exp = c.expiry ? '<span class="pq-cert-meta">expires ' + esc(certDate(c.expiry)) + '</span>' : '';
     return '<div class="pq-cert-item"><span class="pq-cert-name">' + esc(c.name || 'certificate') + '</span>' + to + dev + kind + exp + '</div>';
   }).join('');
-  var shown = Math.min(rows.length, CAP);
-  var note = (capped || g.n > rows.length)
-    ? '<div class="pq-cert-meta" style="margin-top:7px">Showing ' + shown + ' of ' + g.n + ' — open this group in Defender for the full list.</div>'
-    : (rows.length > CAP ? '<div class="pq-cert-meta" style="margin-top:7px">+' + (rows.length - CAP) + ' more…</div>' : '');
-  return '<div class="pq-cert-list"><b>' + g.n + ' ' + esc(g.label) + ' certificate' + (g.n===1?'':'s') + '</b>' + items + note + '</div>';
+  var more = rows.length > N
+    ? '<button class="pq-morebtn" data-certlistmore="' + esc(g.label) + '">Show ' + Math.min(CERT_LIST_PAGE, rows.length - N) + ' more of ' + rows.length + '</button>'
+    : '';
+  // When the live read itself was capped (the fetch cap, or summarise > fetched), the full set lives in Defender.
+  var capNote = (capped || g.n > rows.length)
+    ? '<div class="pq-cert-meta" style="margin-top:7px">Read ' + rows.length + ' of ' + g.n + ' — open this group in Defender for the full list.</div>'
+    : '';
+  return '<div class="pq-cert-list"><b>' + g.n + ' ' + esc(g.label) + ' certificate' + (g.n===1?'':'s') + '</b>' + items + more + capNote + '</div>';
 }
 // Best-effort date trim for a certificate ExpirationDate string.
 function certDate(s){ var d = new Date(s); return isNaN(d.getTime()) ? String(s).slice(0,10) : d.toISOString().slice(0,10); }
@@ -34634,10 +34752,20 @@ function buildHow(t){
   + '</div>';
 }
 function wire(root){
+  // Top-level tabs (Cryptography in use / Operating system / Devices).
+  root.querySelectorAll(".pq-tab[data-tab]").forEach(function(el){
+    el.addEventListener("click", function(){ STATE.tab = el.getAttribute("data-tab"); if (LAST) render(LAST); });
+  });
+  // Crypto tab: filter the per-device migration-workload pivot. Re-render only the pivot table so the caret stays put.
+  var cq = root.querySelector("#pq-certq");
+  if (cq) cq.addEventListener("input", function(){
+    STATE.certQ = cq.value; STATE.certPivotN = CERT_PIVOT_PAGE;
+    var holder = document.getElementById("pq-certpivot"); if (holder && LAST) holder.innerHTML = certPivotTable(LAST);
+  });
   root.querySelectorAll(".pq-funnel .f.clk").forEach(function(el){
     el.addEventListener("click", function(){
       var b = el.getAttribute("data-fbucket");
-      STATE.bucket = (STATE.bucket === b ? "" : b); STATE.osFilter = "";
+      STATE.bucket = (STATE.bucket === b ? "" : b); STATE.osFilter = ""; STATE.tab = "devices";   // jump to the list the filter acts on
       if (LAST) render(LAST);
       var d = document.getElementById("pq-devwrap"); if (d && d.scrollIntoView) d.scrollIntoView({ behavior:"smooth", block:"center" });
     });
@@ -34661,11 +34789,20 @@ function wire(root){
   if (!root._pqDeleg) {
     root._pqDeleg = true;
     root.addEventListener("click", function(ev){
-      var tr = ev.target && ev.target.closest ? ev.target.closest("tr.pq-row") : null;
+      var tgt = ev.target;
+      // "Show more" in the Crypto device pivot — grow the page, re-render just the pivot table.
+      var pm = tgt && tgt.closest ? tgt.closest("[data-certmore]") : null;
+      if (pm) { STATE.certPivotN = (STATE.certPivotN || CERT_PIVOT_PAGE) + CERT_PIVOT_PAGE;
+        var pv = document.getElementById("pq-certpivot"); if (pv && LAST) pv.innerHTML = certPivotTable(LAST); return; }
+      // "Show more" inside an expanded cert group — grow that group's list, full re-render (it lives in a detail row).
+      var lm = tgt && tgt.closest ? tgt.closest("[data-certlistmore]") : null;
+      if (lm) { var lbl = lm.getAttribute("data-certlistmore");
+        STATE.certListN[lbl] = (STATE.certListN[lbl] || CERT_LIST_PAGE) + CERT_LIST_PAGE; if (LAST) render(LAST); return; }
+      var tr = tgt && tgt.closest ? tgt.closest("tr.pq-row") : null;
       if (!tr) return;
       var okey = tr.getAttribute("data-os");
       if (okey != null) {
-        STATE.osFilter = (STATE.osFilter === okey ? "" : okey); STATE.bucket = "";
+        STATE.osFilter = (STATE.osFilter === okey ? "" : okey); STATE.bucket = ""; STATE.tab = "devices";   // show the devices it selects
         if (LAST) render(LAST);
         var dv = document.getElementById("pq-devwrap"); if (dv && dv.scrollIntoView) dv.scrollIntoView({ behavior:"smooth", block:"center" });
         return;
