@@ -1045,6 +1045,9 @@
     const p = jp(v); const out = [];
     const SKIP = /^(title|name|displayname|description|desc|id|indicatorid|severity|level|type|kind|category|count|@.*)$/i;
     const add = (id, o) => {
+      // A value may arrive as a serialized JSON object (Defender sometimes nests each indicator as a JSON
+      // string rather than an object). Parse it so we read its real title, not the raw blob.
+      if (typeof o === "string") { const s = o.trim(); if (s.charAt(0) !== "{") return; try { o = JSON.parse(s); } catch (e) { return; } }
       if (!o || typeof o !== "object" || Array.isArray(o)) return;
       const title = o.title || o.name || o.displayName; if (!title) return;
       // Capture any asset-like values the indicator carries (a flagged user / device / resource), beyond the generic text.
@@ -1078,7 +1081,17 @@
     if (p && typeof p === "object" && !Array.isArray(p)) {
       Object.keys(p).forEach(k => { if (k.charAt(0) === "@") return; add(k, p[k]); });
     } else if (Array.isArray(p)) {
-      p.forEach(o => { if (typeof o === "string") { if (o && o.charAt(0) !== "@") out.push({ id: o, title: o, desc: "", assets: [] }); } else add(o && (o.id || o.indicatorId), o); });
+      p.forEach(o => {
+        if (typeof o === "string") {
+          const s = o.trim(); if (!s || s.charAt(0) === "@") return;
+          // Each member may be a serialized indicator object (or array of them) — parse so we group on the real
+          // title (e.g. "Dormant agent"), not the full JSON blob. A blob as the key also splits otherwise-identical
+          // indicators that differ only by lastUpdatedDateTime. A plain (non-JSON) string stays a bare title.
+          if (s.charAt(0) === "{") add(null, s);
+          else if (s.charAt(0) === "[") { try { JSON.parse(s).forEach(x => add(x && (x.id || x.indicatorId), x)); } catch (e) {} }
+          else out.push({ id: s, title: s, desc: "", assets: [] });
+        } else add(o && (o.id || o.indicatorId), o);
+      });
     }
     return out;
   }
@@ -1578,10 +1591,7 @@
     return true;
   }
   // A segment is one category, or "tenant" = every agent in the tenant (with and without an Entra identity).
-  // The "local" scope keys on a.local (Defender's "Local agents"), not on category: a local agent that also
-  // carries an Entra agent ID is category "identity" (identity wins in normAgent), so it would otherwise vanish
-  // from Local even though Defender lists it there. It then shows under both Local and Tenant agents → With identity.
-  function inSeg(a, seg) { return seg === "tenant" ? (a.category === "identity" || a.category === "registry") : seg === "local" ? !!a.local : a.category === seg; }
+  function inSeg(a, seg) { return seg === "tenant" ? (a.category === "identity" || a.category === "registry") : a.category === seg; }
   function matches(a) { return inSeg(a, STATE.seg) && matchRest(a); }
 
   function platformCounts(list) { const m = {}; list.forEach(a => m[a.platform] = (m[a.platform] || 0) + 1); return m; }
@@ -2014,11 +2024,9 @@
     const sh = $("cpShown");
     if (sh) {
       const of = crossActive() ? all().length : all().filter(a => inSeg(a, STATE.seg)).length;
-      // A local agent that also carries an Entra agent ID is listed here and under Tenant agents → With identity.
-      const dualId = STATE.seg === "local" && !crossActive() ? all().filter(a => a.local && a.managed).length : 0;
       // Local agents are listed once per app, while the scope count is per install (one per device).
       sh.textContent = STATE.seg === "local" && !crossActive()
-        ? "Showing " + shownCount + " local agent" + (shownCount === 1 ? "" : "s") + " · " + of + " install" + (of === 1 ? "" : "s") + " in total" + (dualId ? " · " + dualId + " also carry an Entra agent ID (listed under Tenant agents too)" : "")
+        ? "Showing " + shownCount + " local agent" + (shownCount === 1 ? "" : "s") + " · " + of + " install" + (of === 1 ? "" : "s") + " in total"
         : "Showing " + shownCount + " of " + of + " agents" + (crossActive() ? " across all scopes" : "");
     }
     $("segs").querySelectorAll("tr.ag").forEach(tr => tr.addEventListener("click", () => {
@@ -3745,6 +3753,25 @@ CurrentState
           "New-MgServicePrincipalAppRoleAssignment -ServicePrincipalId $TCM.Id -BodyParameter @{ AppRoleId = $Role.Id; ResourceId = $Graph.Id; PrincipalId = $TCM.Id }"].join("\n"))}</pre></details></div>`;
     } else if (!DEMO && viaSnap) {
       h += `<div class="note"><button class="btn sm" id="setSnap" type="button">Take a new snapshot</button> <span id="setSnapMsg" class="muted">Counts against the tenant's Tenant Governance snapshot quota.</span></div>`;
+    }
+
+    // Policy templates — the one other Agents → Settings tile with a (delegated) Graph read:
+    // /copilot/admin/catalog/policyTemplates (CopilotPackages.Read.All). Listed here by name; an honest
+    // "not read" when the beta endpoint isn't served for this tenant. The remaining tiles (management rules,
+    // feedback sharing, gateways, tags) have no Graph read surface in preview, so they are named as
+    // unreadable rather than shown as false passes.
+    {
+      const tpls = DATA.policyTemplateList || null;
+      const chip = t => `<span title="${esc(t.description || t.name)}" style="display:inline-block;border:1px solid var(--border);border-radius:6px;padding:1px 8px;margin:3px 4px 0 0">${esc(t.name)}</span>`;
+      h += `<div class="note"><b>Policy templates.</b> `
+        + (tpls
+            ? (tpls.length
+                ? `${tpls.length} preset template${tpls.length === 1 ? "" : "s"} applied when an agent is published or activated — ` + tpls.map(chip).join("")
+                : `No policy templates are configured in this tenant.`)
+            : `<span class="muted">Not read — Graph beta <code>/copilot/admin/catalog/policyTemplates</code> isn't served for this tenant yet (needs CopilotPackages.Read.All + Microsoft Agent 365). Shown as N/A, not a false pass.</span>`)
+        + ` <a class="plink" href="https://learn.microsoft.com/microsoft-agent-365/admin/policy-template" target="_blank" rel="noopener">Learn ↗</a>`
+        + `<div style="margin-top:6px;font-size:11px;color:var(--muted)">The other Agents → Settings tiles — agent management rules, feedback sharing, gateways and tags — have no Microsoft Graph read in preview, so they're named here rather than guessed.</div>`
+        + `</div>`;
     }
 
     const nc = Array.from(needConsent).filter(x => x === SET_READ[0] || x === TCM_READ[0]);
