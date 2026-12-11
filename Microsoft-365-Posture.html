@@ -23025,6 +23025,7 @@ const GRAPH  = 'https://graph.microsoft.com';
 const CORE_SCOPES = [GRAPH + '/Policy.Read.All', GRAPH + '/CrossTenantInformation.ReadBasic.All'];
 const GUEST_SCOPE = [GRAPH + '/User.Read.All'];
 const GDAP_SCOPE = [GRAPH + '/DelegatedAdminRelationship.Read.All'];
+const PADMIN_SCOPE = [GRAPH + '/RoleManagement.Read.Directory'];
 const CID_KEY = 'blue16_xtap_client_id';
 const TID_KEY = 'blue16_xtap_tenant_id';
 const GUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
@@ -23504,6 +23505,35 @@ function buildFindings(ctx) {
     });
   }
 
+  // ── Partner admin channel (legacy DAP / role-assigned groups) ───────────
+  const pa = ctx.padmin;
+  if (pa && pa.state === 'ok') {
+    pa.groups.filter(g => g.isDapGroup).forEach(g => {
+      const roleList = g.roles.map(r => r.n).join(', ') || '(no roles)';
+      const sev = g.topTier >= 4 ? 'critical' : g.topTier >= 3 ? 'high' : 'low';
+      add(sev, 'PADM-' + String(g.id || g.name).replace(/\W+/g, '').slice(0, 12),
+        'CSP partner channel: the “' + g.name + '” group holds ' + (g.topTier >= 4 ? 'Global Administrator' : 'standing admin') + ' in your tenant',
+        'This is a legacy Delegated Admin Privileges (DAP) group. A Cloud Solution Provider uses it to grant its '
+        + 'technicians standing ' + roleList + ' access — it persists until revoked, has no just-in-time activation or '
+        + 'MFA gate, and does NOT appear as a delegated-admin (GDAP) relationship, so it is invisible in that section. '
+        + (g.topTier >= 4 ? 'A compromise of that partner is a compromise of your tenant — the service-provider trust-chain path abused in the wild. ' : ''),
+        'Verify the partner on the Delegated Administration page (Entra admin center). If the CSP should use least-privileged GDAP instead, remove the DAP relationship from the Partners page in the Microsoft Admin Center; Microsoft removes DAP automatically 30 days after a GDAP relationship is created.',
+        'roleAssignments · group ' + (g.id || g.name) + ' · ' + roleList, REF.spChain);
+    });
+    // Non-DAP role-assignable groups that hold takeover roles: not necessarily a partner, but a renamed/nested
+    // partner group hides exactly here, so prompt one verification rather than flagging each as a partner finding.
+    const others = pa.groups.filter(g => !g.isDapGroup && g.topTier >= 4);
+    if (others.length) {
+      add('medium', 'PADM-REVIEW',
+        others.length + ' role-assignable ' + plural(others.length, 'group') + ' hold tenant-takeover roles',
+        'These groups hold Global Administrator / privileged roles: ' + others.slice(0, 6).map(g => '“' + g.name + '”').join(', ')
+        + (others.length > 6 ? ', …' : '') + '. A role-assignable group is a legitimate pattern (PIM-for-groups), but it is '
+        + 'also where a renamed or nested CSP/partner group can hold standing admin without the well-known DAP name.',
+        'Confirm each group is yours and not a partner/CSP channel; the members of a partner group are the partner’s staff. Prefer PIM-for-groups with activation and approval over standing membership.',
+        others.map(g => 'roleAssignments · group ' + (g.id || g.name)).join('\n'));
+    }
+  }
+
   // ── Consented external apps (OAuth supply chain) ────────────────────────
   const ca = ctx.consentApps;
   if (ca && ca.state === 'ok') {
@@ -23630,8 +23660,9 @@ async function run() {
 
     const guests = await loadGuests(partners, names, def);
     const gdap = await loadGdap(false);
+    const padmin = await loadPartnerRoles(false);
 
-    LAST = { def, partners, sync, syncErr, names, namesAttempted, namesErr, guests, gdap, home, at: new Date() };
+    LAST = { def, partners, sync, syncErr, names, namesAttempted, namesErr, guests, gdap, padmin, home, at: new Date() };
     LAST.consentApps = loadConsentedApps();
     await resolveConsentOwners(LAST.consentApps, names, tok);
     LAST.findings = buildFindings(LAST);
@@ -23762,6 +23793,59 @@ const GDAP_ROLES = {
 const GDAP_TIER_SEV = { 4: 'critical', 3: 'high', 2: 'medium', 1: 'low', 0: 'medium' };
 function _gdapRole(id) { return GDAP_ROLES[id] || { n: 'role ' + String(id || '').slice(0, 8) + '…', t: 2 }; }
 
+// The CSP/legacy-DAP admin channel: directory-role assignments held by SECURITY GROUPS. A Cloud Solution
+// Provider's DAP relationship delegates Global Administrator + Helpdesk Administrator to the partner through
+// the well-known "Admin Agents" / "Helpdesk Agents" groups in YOUR tenant, and that access persists until
+// revoked — it is NOT a delegatedAdminRelationship, so the GDAP section never shows it. Role-assignable groups
+// are also where a renamed/nested partner group can hide. Pure so it can be unit-tested against the built bundle.
+/* PADM-CLASSIFY:BEGIN */
+const DAP_GROUP_RE = /^(admin agents|helpdesk agents)$/i;   // the two well-known CSP DAP groups (display name)
+function padminClassify(assignments, roleMap) {
+  roleMap = roleMap || {};
+  const byGroup = {};
+  (assignments || []).forEach(a => {
+    const p = a.principal || {};
+    // Only GROUP principals — a user/SP holding a role is ordinary admin, not the partner channel.
+    if (String(p['@odata.type'] || '').toLowerCase().indexOf('group') < 0) return;
+    const gid = p.id || p.displayName || JSON.stringify(a);
+    const name = p.displayName || '(unnamed group)';
+    const g = byGroup[gid] || (byGroup[gid] = { id: p.id || '', name, roles: [], topTier: 0, isDapGroup: DAP_GROUP_RE.test(name.trim()) });
+    const ri = roleMap[a.roleDefinitionId] || { n: 'role ' + String(a.roleDefinitionId || '').slice(0, 8) + '…', t: 2 };
+    if (!g.roles.some(x => x.id === a.roleDefinitionId)) g.roles.push({ id: a.roleDefinitionId, n: ri.n, t: ri.t });
+    g.topTier = Math.max(g.topTier, ri.t);
+  });
+  return Object.keys(byGroup).map(k => byGroup[k])
+    .sort((x, y) => (y.isDapGroup - x.isDapGroup) || (y.topTier - x.topTier) || (y.roles.length - x.roles.length));
+}
+/* PADM-CLASSIFY:END */
+
+/** Optional (same silent-first / top-up pattern as GDAP). Reads directory role assignments held by groups —
+ *  the legacy-DAP / CSP standing-admin channel that delegatedAdminRelationships does not surface. */
+async function loadPartnerRoles(interactive) {
+  let tok;
+  try { tok = await token(PADMIN_SCOPE, !!interactive); }
+  catch (e) {
+    const code = (e && e.errorCode) || '';
+    if (!interactive) return { state: 'not-loaded' };
+    if (['consent_required', 'access_denied', 'invalid_grant'].some(c => code.indexOf(c) > -1))
+      return { state: 'denied', error: (e && e.message) || code };
+    if (['user_cancelled', 'popup_window_error'].some(c => code.indexOf(c) > -1))
+      return { state: 'not-loaded' };
+    return { state: 'error', error: (e && e.message) || code || String(e) };
+  }
+  try {
+    const assigns = await graphAll('/v1.0/roleManagement/directory/roleAssignments?$expand=principal&$top=999', tok, null, 10);
+    const groups = padminClassify(assigns, GDAP_ROLES);
+    return { state: 'ok', groups, total: groups.length,
+      dap: groups.filter(g => g.isDapGroup).length,
+      takeover: groups.filter(g => g.topTier >= 4).length };
+  } catch (e) {
+    const msg = (e && e.message) || String(e);
+    if (e && e.status === 403) return { state: 'denied', error: msg };
+    return { state: 'error', error: msg };
+  }
+}
+
 /** Optional (same silent-first / top-up pattern as guests). Reads delegated-admin (GDAP) relationships. */
 async function loadGdap(interactive) {
   let tok;
@@ -23861,6 +23945,15 @@ async function loadGdapNow() {
   const btn = document.getElementById('btn-load-gdap');
   if (btn) { btn.disabled = true; btn.textContent = 'Loading…'; }
   LAST.gdap = await loadGdap(true);
+  LAST.findings = buildFindings(LAST);
+  render(LAST);
+}
+/** Re-run only the partner-admin-channel half, after an interactive consent top-up. */
+async function loadPartnerRolesNow() {
+  if (!LAST) return;
+  const btn = document.getElementById('btn-load-padmin');
+  if (btn) { btn.disabled = true; btn.textContent = 'Loading…'; }
+  LAST.padmin = await loadPartnerRoles(true);
   LAST.findings = buildFindings(LAST);
   render(LAST);
 }
@@ -24012,7 +24105,7 @@ let VIEW = 'overview';
 
 // Findings are numbered by where they were found, so the section that owns a
 // check is the section that shows it.
-const scopeOf = id => id.indexOf('GDAP') === 0 ? 'gdap' : id.indexOf('XCON') === 0 ? 'consent' : id.charAt(0) === 'D' ? 'baseline' : id.charAt(0) === 'P' ? 'partners' : 'guests';
+const scopeOf = id => id.indexOf('GDAP') === 0 ? 'gdap' : id.indexOf('PADM') === 0 ? 'padmin' : id.indexOf('XCON') === 0 ? 'consent' : id.charAt(0) === 'D' ? 'baseline' : id.charAt(0) === 'P' ? 'partners' : 'guests';
 const PERM_SEV = { 4: 'critical', 3: 'high', 2: 'medium', 1: 'low', 0: 'low' };
 
 function bandColour(sev) {
@@ -24678,6 +24771,56 @@ function gdapList(g) {
   return '<div class="card"><div class="card-b flush">' + rows + '</div></div>';
 }
 
+// Partner admin channel section — legacy DAP / CSP standing admin, read as directory-role assignments held by
+// groups (the GDAP section shows only delegatedAdminRelationships). Same optional-scope state machine as GDAP.
+function viewPartnerRoles(ctx, compact) {
+  const p = ctx.padmin || {};
+  const own = ctx.findings.filter(x => scopeOf(x.id) === 'padmin');
+  let h = '<div class="band" id="ext-padmin">' +
+      '<span class="band-t">Partner admin channel</span>' +
+      '<span class="band-s">Legacy DAP / CSP standing admin — directory roles held by groups, which GDAP does not show</span></div>';
+  if (p.state === 'not-loaded') {
+    h += '<div class="note note-info"><b>Not loaded yet.</b> This reads directory role assignments with ' +
+      'delegated <code>RoleManagement.Read.Directory</code> and surfaces the groups that hold them — the legacy-DAP ' +
+      '“Admin Agents” / “Helpdesk Agents” channel a CSP uses, which does not appear as a GDAP relationship. The current ' +
+      'token does not carry that scope (it needs admin consent). One more sign-in adds it.' +
+      '<div style="margin-top:10px"><button class="btn btn-primary" id="btn-load-padmin" style="padding:7px 14px;font-size:12.5px">Load role groups</button></div></div>';
+  } else if (p.state === 'denied') {
+    h += '<div class="note note-warn"><b>Refused.</b> <code>RoleManagement.Read.Directory</code> was not granted to this ' +
+      'sign-in (it requires admin consent). ' + esc(p.error || '') + '</div>';
+  } else if (p.state === 'error') {
+    h += '<div class="note note-warn"><b>Not evaluated.</b> ' + esc(p.error || '') + '</div>';
+  } else if (p.state === 'ok' && !p.total) {
+    h += '<div class="note note-info"><b>No role-assigned groups.</b> No security group holds a directory role, so no ' +
+      'legacy-DAP / CSP standing-admin channel is present. Standing admin held directly by users or service principals ' +
+      'is covered by the Workload view.</div>';
+  } else if (p.state === 'ok') {
+    h += '<div class="grid">' +
+      tile(p.total, 'Role-assigned groups', 'groups holding a directory role', p.total ? 'info' : 'low') +
+      tile(p.dap, 'CSP DAP groups', 'Admin / Helpdesk Agents', p.dap ? 'critical' : 'low') +
+      tile(p.takeover, 'With takeover roles', 'Global Admin / privileged', p.takeover ? 'high' : 'low') +
+      '</div>' + padminList(p);
+  }
+  if (!compact) h += '<div class="band" style="' + bandColour(worstOf(own) || 'info') + '">' +
+      '<span class="band-t">What this channel costs you</span>' +
+      '<span class="band-s">' + own.length + ' ' + plural(own.length, 'finding') + '</span></div>' +
+    findingsBlock(own, p.state === 'ok' ? 'Nothing flagged on the partner admin channel.' : 'No findings, because role assignments have not been read.');
+  return h;
+}
+function padminList(p) {
+  const rows = p.groups.map(g => {
+    const sev = g.isDapGroup ? (g.topTier >= 4 ? 'critical' : g.topTier >= 3 ? 'high' : 'low') : (g.topTier >= 4 ? 'medium' : 'low');
+    const col = SEV_COL[sev] || 'var(--dim)';
+    const chips = g.roles.map(r => '<span class="gchip" style="--rc:' + (SEV_COL[GDAP_TIER_SEV[r.t]] || 'var(--muted)') + '">' + esc(r.n) + '</span>').join('');
+    const tag = g.isDapGroup ? ' <span class="gunv" title="Well-known CSP delegated-admin group">CSP DAP group</span>' : '';
+    return '<div class="grow" style="--fc:' + col + '"><div class="gtop"><span class="gname">' + esc(g.name) + tag + '</span>' +
+      '<span class="gmeta">' + g.roles.length + ' ' + plural(g.roles.length, 'role') +
+      (g.id ? ' · <span class="mono">' + esc(g.id) + '</span>' : '') + '</span></div>' +
+      '<div class="gchips">' + (chips || '<span class="gchip">directory role</span>') + '</div></div>';
+  }).join('');
+  return '<div class="card"><div class="card-b flush">' + rows + '</div></div>';
+}
+
 // Consented-external-apps section — the OAuth-app channel, correlated from the Workload scan and grouped by
 // publisher tenant. If the Workload view has not been scanned, offer to scan + correlate (no new scope).
 function viewConsent(ctx, compact) {
@@ -24734,7 +24877,7 @@ function consentList(c) {
 // with one findings block at the end. Matches the layout of the other posture views.
 // Sticky section nav — one chip per band, in render order; scrolls and highlights.
 function jumpNav(ctx) {
-  const items = [['ext-baseline', 'Baseline'], ['ext-partners', 'Partners'], ['ext-guests', 'Guests'], ['ext-gdap', 'Delegated admin'], ['ext-consent', 'Consented apps'], ['ext-findings', 'Findings']];
+  const items = [['ext-baseline', 'Baseline'], ['ext-partners', 'Partners'], ['ext-guests', 'Guests'], ['ext-gdap', 'Delegated admin'], ['ext-padmin', 'Partner admin'], ['ext-consent', 'Consented apps'], ['ext-findings', 'Findings']];
   return '<div class="jumpnav">' + items.map(x =>
     '<span class="jn" role="button" tabindex="0" data-sec="' + x[0] + '">' + esc(x[1]) + '</span>').join('') + '</div>';
 }
@@ -24775,6 +24918,7 @@ function render(ctx) {
     + viewPartners(ctx, true)
     + viewGuests(ctx, true)
     + viewGdap(ctx, true)
+    + viewPartnerRoles(ctx, true)
     + viewConsent(ctx, true)
     + externalFindings(ctx)
     + partnerDrawer(ctx);
@@ -24800,6 +24944,8 @@ function render(ctx) {
   if (gb) gb.onclick = loadGuestsNow;
   const gdb = document.getElementById('btn-load-gdap');
   if (gdb) gdb.onclick = loadGdapNow;
+  const pab = document.getElementById('btn-load-padmin');
+  if (pab) pab.onclick = loadPartnerRolesNow;
   const cnb = document.getElementById('btn-load-consent');
   if (cnb) cnb.onclick = loadConsentAppsNow;
   const cp = document.getElementById('epx-copy');
